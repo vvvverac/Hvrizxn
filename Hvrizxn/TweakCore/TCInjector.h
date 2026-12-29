@@ -14,6 +14,15 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)injectRegisteredTweaksIntoPID:(pid_t)pid
                              logBlock:(void (^ _Nullable)(NSString *line))logBlock
                                 error:(NSError **)error;
+/// Injects enabled tweaks into every running mobile process whose filter
+/// matches (SpringBoard gets the spawn hook, which loads its tweaks).
+/// Processes already handled since the last reset are skipped. Returns how
+/// many processes were injected during this call.
+- (NSInteger)sweepRegisteredTweaksWithLogBlock:
+    (void (^ _Nullable)(NSString *line))logBlock;
+/// Forgets which processes were already injected, so the next sweep reloads
+/// the registry into them (used after installing or removing a package).
+- (void)resetInjectedProcessTracking;
 - (BOOL)ensureSpringBoardHook:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;
@@ -21,5 +30,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Low-level override consumed by the TweakCore Duo executor.
 FOUNDATION_EXPORT void TCSetDuoInjectionTarget(pid_t pid, const char *name);
+
+/// YES when the last respring needed the remote-call fallback (the caller
+/// thread in the watcher stays parked in the dead target, so the watcher
+/// process should exit after replying and let the app spawn a fresh one).
+FOUNDATION_EXPORT BOOL TCInjectorRespringNeedsWatcherExit(void);
 
 NS_ASSUME_NONNULL_END

@@ -41,7 +41,7 @@ final class AppModel: ObservableObject {
     ]
 
     init() {
-        _ = try? TCVirtualFS.shared().prepareDirectories(nil)
+        _ = try? TCVirtualFS.shared().prepareDirectories()
         refreshInstalled()
         if let args = ProcessInfo.processInfo.environment["TWEAKCORE_SHARED_DEB"],
            !args.isEmpty {

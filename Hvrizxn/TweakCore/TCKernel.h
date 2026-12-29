@@ -20,6 +20,16 @@ typedef void (^TCLogBlock)(NSString *line);
 - (BOOL)start:(NSError **)error;
 - (void)stop;
 - (BOOL)readAddress:(uint64_t)address buffer:(void *)buffer size:(size_t)size;
+/// Age of the long-lived bulk read session in seconds (0 when none is open).
+@property (nonatomic, readonly) NSTimeInterval bulkSessionAgeSeconds;
+/// How many times the bulk read session has been renewed after a failure.
+@property (nonatomic, readonly) NSUInteger bulkSessionRefreshCount;
+/// Error text from the most recent failed kernel read (empty after a success).
+@property (nonatomic, copy, readonly) NSString *lastReadError;
+/// Probe reads around the kernel image and allproc; each line reports
+/// ok/value/err so DIAG shows whether failures are session-wide or address
+/// specific. Reading is read-only.
+- (NSArray<NSString *> *)diagnoseKernelReadsIncludingAllproc:(uint64_t)allproc;
 - (BOOL)read64:(uint64_t)address value:(uint64_t *)value;
 - (uint64_t)read64OrZero:(uint64_t)address;
 - (uint32_t)read32OrZero:(uint64_t)address;

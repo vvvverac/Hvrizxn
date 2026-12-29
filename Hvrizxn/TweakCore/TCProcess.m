@@ -22,29 +22,42 @@ enum { TCProcPIDTBSDINFO = 3 };
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int proc_listallpids(void *buffer, int buffersize);
 
-// SpringBoard's pid without libproc enumeration and without any kernel read:
-// SpringBoardServices answers it for the display identifier
-// com.apple.springboard. Returns -1 when the lookup is unavailable.
-static pid_t TCSpringBoardPIDFromServices(void) {
+// SpringBoard's pid without libproc enumeration: SpringBoardServices answers
+// it for the display identifier com.apple.springboard. Returns -1 when the
+// lookup is unavailable; statusOut then says why (dlopen error, missing
+// symbol, or the value it returned) for the DIAG report.
+static pid_t TCSpringBoardPIDFromServices(NSString **statusOut) {
     static dispatch_once_t once;
     static int (*lookup)(CFStringRef, pid_t *);
+    static NSString *status;
     dispatch_once(&once, ^{
         void *framework = dlopen(
             "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
             RTLD_LAZY | RTLD_LOCAL);
-        if (framework) {
-            lookup = (int (*)(CFStringRef, pid_t *))(void *)dlsym(
-                framework, "SBSProcessIDForDisplayIdentifier");
+        if (!framework) {
+            const char *why = dlerror();
+            status = [NSString stringWithFormat:@"dlopen failed: %s",
+                why ? why : "no error text"];
+            return;
         }
+        lookup = (int (*)(CFStringRef, pid_t *))(void *)dlsym(
+            framework, "SBSProcessIDForDisplayIdentifier");
+        if (!lookup) status = @"SBSProcessIDForDisplayIdentifier missing";
     });
+    if (statusOut) *statusOut = status ?: @"ok";
     if (!lookup) return -1;
     pid_t pid = 0;
     int result = lookup((__bridge CFStringRef)@"com.apple.springboard", &pid);
+    if (statusOut) *statusOut = [NSString stringWithFormat:
+        @"ok lookup=%d out=%d", result, (int)pid];
     if (pid > 1) return pid;
     // Tolerate the variant ABI that returns the pid directly.
     if (result > 1) return (pid_t)result;
     return -1;
 }
+
+// SpringBoard's pid as found through the kernel walk (0 = not found yet).
+static pid_t gTCSpringBoardKernelPID;
 
 typedef struct {
     uint32_t pid;
@@ -186,7 +199,9 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     TCKernel *kernel = TCKernel.shared;
     const KRWDuoRemoteCallOffsets *o =
         KRWDuoRemoteCallOffsetsForCurrentTarget();
-    if (!kernel.ready || !o || !o->pid_hash_descriptor || pid <= 1) {
+    // pid 1 (launchd) is allowed here: the SpringBoard kernel walk starts
+    // from it. Callers that target processes still reject pid <= 1.
+    if (!kernel.ready || !o || !o->pid_hash_descriptor || pid < 1) {
         if (trace) [trace addObject:
             @"hash skipped: no PID hash descriptor for this target"];
         return 0;
@@ -323,6 +338,81 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     return pids;
 }
 
+// SpringBoard's pid through the kernel when SpringBoardServices has no answer
+// and proc_pidinfo cannot name other processes. Resolve launchd (pid 1)
+// through the PID hash table, then follow proc.p_list.le_prev: p_list is
+// inserted at the allproc head, so le_prev walks from launchd (the oldest
+// process) toward newer ones, and SpringBoard is launched early. Each entry
+// costs two bulk-read windows: the 3-byte name prefix "Spr" and le_prev; the
+// full name and pid are read only on a prefix hit.
+- (pid_t)kernelSpringBoardPIDWithTrace:(NSMutableArray<NSString *> *)trace {
+    TCKernel *kernel = TCKernel.shared;
+    const KRWDuoRemoteCallOffsets *o =
+        KRWDuoRemoteCallOffsetsForCurrentTarget();
+    TCProcLayout layout = TCProcLayoutForCurrentTarget();
+    if (!kernel.ready || !o || !layout.pid || !layout.name || !layout.task)
+        return -1;
+    uint64_t proc = [self hashProcForPID:1 trace:nil];
+    if (!proc) {
+        if (trace) [trace addObject:@"sbwalk launchd pid=1 hash MISS"];
+        return -1;
+    }
+    enum { kSBWalkLimit = 192 };
+    unsigned steps = 0;
+    for (; proc && steps < kSBWalkLimit; ++steps) {
+        char prefix[3] = {0};
+        if (![kernel readAddress:proc + layout.name buffer:prefix
+                            size:sizeof(prefix)]) break;
+        if (prefix[0] == 'S' && prefix[1] == 'p' && prefix[2] == 'r') {
+            NSString *name = [self nameAtProc:proc offset:layout.name];
+            if ([name isEqualToString:@"SpringBoard"]) {
+                uint32_t pid = 0;
+                if (![kernel readAddress:proc + layout.pid buffer:&pid
+                                    size:sizeof(pid)]) break;
+                if (pid > 1) {
+                    if (trace) [trace addObject:[NSString stringWithFormat:
+                        @"sbwalk HIT pid=%d proc=0x%llx steps=%u",
+                        (int)pid, proc, steps]];
+                    return (pid_t)pid;
+                }
+                break;
+            }
+        }
+        // le_next is at proc + layout.next (0); le_prev sits 8 bytes further
+        // and points at the previous entry's le_next field, which is the
+        // previous entry's own address.
+        uint64_t rawPrev = 0;
+        if (![kernel read64:proc + layout.next + 8 value:&rawPrev]) break;
+        uint64_t prev = TCProcCanonicalPointer(rawPrev);
+        if (!prev || prev == proc) break;
+        proc = prev;
+    }
+    if (trace) [trace addObject:[NSString stringWithFormat:
+        @"sbwalk MISS steps=%u last=0x%llx", steps, proc]];
+    return -1;
+}
+
+// SpringBoard resolved through the kernel walk, cached so repeated sweeps and
+// DIAG probes do not repeat it. A cached pid is re-verified through
+// processForPID: (kernel name check), so a SpringBoard restart falls back to a
+// fresh walk instead of returning a stale process.
+- (nullable TCProcessInfo *)springBoardFromKernel {
+    static pid_t cachedPID;
+    if (cachedPID > 1) {
+        TCProcessInfo *info = [self processForPID:cachedPID];
+        if ([info.name isEqualToString:@"SpringBoard"]) return info;
+        cachedPID = 0;
+        gTCSpringBoardKernelPID = 0;
+    }
+    pid_t pid = [self kernelSpringBoardPIDWithTrace:nil];
+    if (pid <= 1) return nil;
+    TCProcessInfo *info = [self processForPID:pid];
+    if (![info.name isEqualToString:@"SpringBoard"]) return nil;
+    cachedPID = pid;
+    gTCSpringBoardKernelPID = pid;
+    return info;
+}
+
 // Slow-path enumeration if proc_listallpids is unavailable: bounded allproc
 // walk, reading p_pid for each entry and the name only for mobile processes.
 - (NSArray<TCProcessInfo *> *)walkMobileProcesses {
@@ -384,7 +474,13 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
 - (NSArray<TCProcessInfo *> *)mobileProcesses {
     NSMutableArray<TCProcessInfo *> *out = [NSMutableArray array];
     NSArray<NSNumber *> *pids = [self allPIDs];
-    pid_t sbPID = TCSpringBoardPIDFromServices();
+    pid_t sbPID = TCSpringBoardPIDFromServices(NULL);
+    if (sbPID <= 1) {
+        // SpringBoardServices gave no pid (and the sandboxed proc_pidinfo
+        // cannot name other processes to find it): ask the kernel.
+        TCProcessInfo *sb = [self springBoardFromKernel];
+        if (sb) sbPID = sb.pid;
+    }
     BOOL listedSpringBoard = NO;
     for (NSNumber *number in pids) {
         @autoreleasepool {
@@ -418,7 +514,8 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     // (proc_listallpids, kill(pid,0) scan) return?
     NSArray<NSNumber *> *libprocPIDs = [self libprocAllPIDs];
     NSArray<NSNumber *> *killPIDs = [self killScannedPIDs];
-    pid_t sbPID = TCSpringBoardPIDFromServices();
+    NSString *sbStatus = nil;
+    pid_t sbPID = TCSpringBoardPIDFromServices(&sbStatus);
     TCProcBSDInfo selfBSD = {0};
     BOOL selfOK = [self bsdInfoForPID:getpid() info:&selfBSD];
     [lines addObject:[NSString stringWithFormat:
@@ -429,11 +526,14 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     TCProcBSDInfo sbBSD = {0};
     BOOL sbOK = sbPID > 1 && [self bsdInfoForPID:sbPID info:&sbBSD];
     [lines addObject:[NSString stringWithFormat:
-        @"walk springboard pid=%d ok=%d name=%@ uid=%d",
+        @"walk springboard services pid=%d ok=%d name=%@ uid=%d status=%@",
         (int)sbPID, sbOK ? 1 : 0,
         sbOK ? TCProcBSDName(&sbBSD) : @"?",
-        (int)(sbOK ? sbBSD.uid : (uid_t)-1)]];
+        (int)(sbOK ? sbBSD.uid : (uid_t)-1), sbStatus ?: @"?"]];
     NSArray<TCProcessInfo *> *mobile = [self mobileProcesses];
+    [lines addObject:[NSString stringWithFormat:
+        @"walk springboard kernel pid=%d (launchd le_prev walk)",
+        (int)gTCSpringBoardKernelPID]];
     [lines addObject:[NSString stringWithFormat:
         @"walk libproc pids=%lu killscan pids=%lu mobile=%lu",
         (unsigned long)libprocPIDs.count, (unsigned long)killPIDs.count,
@@ -530,11 +630,13 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     // SpringBoard is the one target needed on every sweep: resolve its pid
     // directly so a refused libproc enumeration cannot hide it.
     if ([name isEqualToString:@"SpringBoard"]) {
-        pid_t sbPID = TCSpringBoardPIDFromServices();
+        pid_t sbPID = TCSpringBoardPIDFromServices(NULL);
         if (sbPID > 1) {
             TCProcessInfo *info = [self processForPID:sbPID];
             if ([info.name isEqualToString:@"SpringBoard"]) return info;
         }
+        TCProcessInfo *sb = [self springBoardFromKernel];
+        if (sb) return sb;
     }
     for (TCProcessInfo *info in [self mobileProcesses]) {
         if ([info.name isEqualToString:name])

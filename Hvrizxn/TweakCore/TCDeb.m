@@ -222,7 +222,12 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         [NSString stringWithFormat:@".tc-archive-%@", NSUUID.UUID.UUIDString]];
     [NSFileManager.defaultManager createDirectoryAtPath:scratch
                                 withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *plain = [self decompressArchiveMember:archiveData name:archiveName error:nil];
+    NSError *decompressError = nil;
+    NSData *plain = [self decompressArchiveMember:archiveData name:archiveName error:&decompressError];
+    if (!plain && logBlock) {
+        logBlock([NSString stringWithFormat:@"Archive %@: %@", archiveName,
+            decompressError.localizedDescription ?: @"not decompressible in-app"]);
+    }
     NSString *archivePath = [scratch stringByAppendingPathComponent:@"archive.tar"];
     NSData *toWrite = plain ?: archiveData;
     if (![toWrite writeToFile:archivePath atomically:YES]) {
@@ -230,6 +235,8 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         return NO;
     }
     int status = 0;
+    NSUInteger extractedFiles = 0;
+    NSMutableArray<NSString *> *writtenDylibs = [NSMutableArray array];
     if (!plain) {
         // xz/lzma/zstd archives are delegated to the system tar when present.
         const char *tarPaths[] = {"/usr/bin/tar", "/bin/tar", NULL};
@@ -298,7 +305,10 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
                     NSString *rest = [field substringFromIndex:sp.location + 1];
                     NSRange eq = [rest rangeOfString:@"="];
                     if (eq.location == NSNotFound) continue;
-                    NSString *key = [field substringToIndex:sp.location];
+                    // key comes from the "key=value" pair, not from the
+                    // record length in front of it: "23 path=..." is
+                    // key "path", value "...".
+                    NSString *key = [rest substringToIndex:eq.location];
                     NSString *val = [rest substringFromIndex:eq.location + 1];
                     out[key] = val;
                 }
@@ -343,13 +353,28 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
                 continue;
             }
             if (type == '0' || type == '\0') {
-                [payload writeToFile:dest atomically:YES];
+                if ([payload writeToFile:dest atomically:YES]) {
+                    extractedFiles++;
+                    if ([path.pathExtension isEqualToString:@"dylib"])
+                        [writtenDylibs addObject:path];
+                }
                 chmod(dest.fileSystemRepresentation, mode ? (mode & 07777) : 0644);
             }
         }
     }
     [NSFileManager.defaultManager removeItemAtPath:scratch error:nil];
-    if (logBlock) logBlock([NSString stringWithFormat:@"Extracted payload to %@", destination]);
+    if (logBlock) {
+        NSMutableString *extra = [NSMutableString string];
+        if (writtenDylibs.count) {
+            NSArray<NSString *> *shown = writtenDylibs.count > 6
+                ? [writtenDylibs subarrayWithRange:NSMakeRange(0, 6)] : writtenDylibs;
+            [extra appendFormat:@" dylibs=[%@%@", [shown componentsJoinedByString:@", "],
+                writtenDylibs.count > 6 ? @", …" : @""];
+            [extra appendString:@"]"];
+        }
+        logBlock([NSString stringWithFormat:@"Extracted payload to %@ (%lu files%@)",
+            destination, (unsigned long)extractedFiles, extra]);
+    }
     return YES;
 }
 
@@ -520,10 +545,17 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         enumeratorAtPath:TCVirtualFS.shared.rootfsPath];
     for (NSString *rel in en) {
         if (![rel.pathExtension isEqualToString:@"dylib"]) continue;
-        if (![rel containsString:@"DynamicLibraries"] &&
-            ![rel containsString:@"TweakInject"]) continue;
+        // Classic substrate locations are always candidates.  Anything else
+        // (e.g. a tweak that installs its dylib under its own Library folder)
+        // only counts when it ships a filter plist next to it, so framework
+        // and app-bundle dylibs are never registered by accident.
+        BOOL classic = [rel containsString:@"DynamicLibraries"] ||
+                       [rel containsString:@"TweakInject"];
+        if (!classic) {
+            if ([rel containsString:@".framework/"] || [rel containsString:@".app/"] ||
+                [rel containsString:@"/Applications/"]) continue;
+        }
         NSString *dylibAbs = [TCVirtualFS.shared.rootfsPath stringByAppendingPathComponent:rel];
-        [tweakPaths addObject:dylibAbs];
         NSString *plist = [[dylibAbs stringByDeletingPathExtension]
             stringByAppendingPathExtension:@"plist"];
         NSDictionary *filter = nil;
@@ -531,6 +563,8 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
             NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:plist];
             if ([plistDict isKindOfClass:NSDictionary.class]) filter = plistDict[@"Filter"];
         }
+        if (!classic && filter == nil) continue;
+        [tweakPaths addObject:dylibAbs];
         NSMutableDictionary *entry = [@{
             @"path": dylibAbs,
             @"package": pkg.packageID,
@@ -568,8 +602,15 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
     }
     if (!replaced) [installed addObject:record];
     [installed writeToFile:TCVirtualFS.shared.installedPlistPath atomically:YES];
-    if (logBlock) logBlock([NSString stringWithFormat:@"Installed %@ (%lu tweak dylib(s))",
-        pkg.name, (unsigned long)tweakPaths.count]);
+    if (logBlock) {
+        logBlock([NSString stringWithFormat:@"Installed %@ (%lu tweak dylib(s))",
+            pkg.name, (unsigned long)tweakPaths.count]);
+        if (tweakPaths.count == 0) {
+            logBlock([NSString stringWithFormat:
+                @"%@ has no injectable .dylib (theme/asset-only package: needs a theme engine such as SnowBoard, not TweakCore injection)",
+                pkg.name]);
+        }
+    }
     return YES;
 }
 

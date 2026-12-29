@@ -3,7 +3,6 @@ import SwiftUI
 struct DebDetailView: View {
     @EnvironmentObject var model: AppModel
     let package: TCDebPackage
-    @State private var installed = false
 
     var body: some View {
         NavigationStack {
@@ -68,7 +67,7 @@ struct DebDetailView: View {
                     .background(Color.white.opacity(0.05))
                     .clipShape(RoundedRectangle(cornerRadius: 16))
 
-                    if model.isInstalling {
+                    if model.installingPackageID == package.packageID {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("Installing through TweakCore…")
@@ -77,9 +76,9 @@ struct DebDetailView: View {
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
-                    } else if installed {
+                    } else if let installedPkg = model.installed.first(where: { $0.packageID == package.packageID }) {
                         VStack(spacing: 10) {
-                            Label("Installed", systemImage: "checkmark.circle.fill")
+                            Label("Installed \(installedPkg.version)", systemImage: "checkmark.circle.fill")
                                 .font(.headline)
                                 .foregroundStyle(.green)
                             Button {
@@ -94,7 +93,6 @@ struct DebDetailView: View {
                     } else {
                         Button {
                             model.install(package)
-                            installed = true
                         } label: {
                             Label("Install Package", systemImage: "arrow.down.circle.fill")
                                 .font(.headline)
@@ -103,12 +101,15 @@ struct DebDetailView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(Color(red: 0.48, green: 0.30, blue: 1.0))
+                        .disabled(model.installingPackageID != nil)
                     }
 
-                    if let error = model.lastError {
+                    // Only this package's own install result is shown here.
+                    if let error = model.installError(for: package) {
                         Text(error)
                             .font(.caption)
                             .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(18)
@@ -121,10 +122,8 @@ struct DebDetailView: View {
                 }
             }
             .onAppear {
-                installed = model.installed.contains {
-                    $0.packageID == package.packageID &&
-                    $0.version == package.version
-                }
+                // Opening a detail sheet never shows an error from an earlier attempt.
+                model.clearInstallError(for: package)
             }
         }
     }

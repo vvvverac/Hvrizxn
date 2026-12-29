@@ -122,8 +122,19 @@
     _lastReadError = @"";
     if (info.bulkReadWindowSize != 0) {
         _bulkOpen = YES;
+        // krw_init leaves its probe models queued for a delayed ANE unload
+        // (1.5 s after load). A session load issued inside that window is
+        // refused with "no ANE resources (transient; retry)". Wait for the
+        // queue to drain before the first session load, and do not re-load
+        // immediately when it is still refused: one attempt per back-off.
+        int drain = krw_transport_quiesce(15000);
+        if (drain != KRWStatusOK) {
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] pre-session ANE drain: %@",
+                krw_last_error() ?: @"unknown"]];
+        }
         NSString *openError = nil;
-        if (![self tryOpenBulkSessionWithAttempts:3 error:&openError]) {
+        if (![self tryOpenBulkSessionWithAttempts:1 error:&openError]) {
             _lastReadError = openError.length ? openError : @"unknown";
             NSTimeInterval delay = [self nextOpenDelayAfterFailure];
             _bulkFailureCount += 1;
@@ -178,10 +189,10 @@
 - (BOOL)tryOpenBulkSessionWithAttempts:(NSUInteger)attempts
                                  error:(NSString **)errorOut {
     if (errorOut) *errorOut = @"";
-    if (!self.ready) {
-        if (errorOut) *errorOut = @"KRW is not ready";
-        return NO;
-    }
+    // Deliberately not gated on self.ready: start: opens the first session
+    // before it flips _ready, so gating here made every init-time open fail
+    // with "KRW is not ready" and left no session open for the first reads.
+    // Every caller (start:, refresh, readAddress:) runs after krw_init.
     if (krw_kread_bulk_session_is_active()) {
         _bulkOpen = YES;
         if (_bulkSessionStartUptime <= 0)

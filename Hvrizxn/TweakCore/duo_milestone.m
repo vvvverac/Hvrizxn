@@ -569,6 +569,16 @@ static BOOL RCRead32(uint64_t address, uint32_t *value,
     return RCRead(address, value, sizeof(*value), error, label);
 }
 
+// TweakCore's watcher thread keeps one process-wide bulk read session open.
+// The other remote-call read sessions share it instead of failing with
+// "already open"; their end calls really close it (several paths need the
+// transport free for exact writes), and TCKernel.readAddress reopens the
+// watcher's session on its next read.
+static int RCSharedBulkSessionBegin(void) {
+    if (krw_kread_bulk_session_is_active()) return KRWStatusOK;
+    return krw_kread_bulk_session_begin();
+}
+
 static BOOL RCReadSessionBegin(NSError **error, NSString *label) {
     if (gRCDuoWorkerIO && gRCDuoWorkerIO->fd >= 0) {
         NSError *workerError = nil;
@@ -579,7 +589,11 @@ static BOOL RCReadSessionBegin(NSError **error, NSString *label) {
             workerError.localizedDescription ?: @"unknown"]);
         return NO;
     }
-    int status = krw_kread_bulk_session_begin();
+    // TweakCore's watcher keeps a persistent bulk session open; reuse it
+    // instead of failing with "already open". The matching end may close it,
+    // and TCKernel.readAddress reopens it on the next read.
+    if (krw_kread_bulk_session_is_active()) return YES;
+    int status = RCSharedBulkSessionBegin();
     if (status == KRWStatusOK) return YES;
     if (error) *error = RCError(status, [NSString stringWithFormat:
         @"%@ read-session begin failed: %@", label,
@@ -876,21 +890,32 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
     if (cachedSlide == slide && cachedDescriptor != 0) {
         descriptor = cachedDescriptor;
     } else {
-        if (!RCRead64(o->pid_hash_descriptor + slide, &descriptor, error,
-                      @"PID hash descriptor")) return NO;
+        NSError *hashError = nil;
+        if (!RCRead64(o->pid_hash_descriptor + slide, &descriptor,
+                      &hashError, @"PID hash descriptor")) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND pid_hash_descriptor_failed addr=0x%016llx err=%@ fallback=allproc",
+                  (unsigned long long)(o->pid_hash_descriptor + slide),
+                  hashError.localizedDescription ?: @"?");
+            goto allproc;
+        }
         cachedDescriptor = descriptor;
         cachedSlide = slide;
     }
 
     unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
     if (shift < 32 || shift > 63) {
-        if (error) *error = RCError(21, @"invalid PID hash shift");
-        return NO;
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND pid_hash_bad_shift desc=0x%016llx shift=%u fallback=allproc",
+              (unsigned long long)descriptor, shift);
+        goto allproc;
     }
     uint64_t mask = UINT64_MAX >> shift;
     if (mask < 7 || mask > UINT32_MAX || (mask & (mask + 1)) != 0) {
-        if (error) *error = RCError(22, @"invalid PID hash mask");
-        return NO;
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND pid_hash_bad_mask desc=0x%016llx mask=0x%llx fallback=allproc",
+              (unsigned long long)descriptor, (unsigned long long)mask);
+        goto allproc;
     }
     uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
     uint64_t index = RCPIDHash((uint32_t)wanted) & (uint32_t)mask;
@@ -903,8 +928,10 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
      * though index<=mask is the only real bound.  On a fresh boot the hash
      * can land in the last 5 buckets; reject only out-of-range indices. */
     if (!RCIsKernelPointer(table) || index > mask) {
-        if (error) *error = RCError(23, @"unsafe PID hash bucket");
-        return NO;
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND pid_hash_unsafe_table table=0x%016llx index=0x%llx fallback=allproc",
+              (unsigned long long)table, (unsigned long long)index);
+        goto allproc;
     }
 
     uint64_t bucketAddr = table + index * sizeof(uint64_t);
@@ -914,8 +941,15 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
           (unsigned long long)mask, (unsigned long long)table,
           (unsigned long long)index, (unsigned long long)bucketAddr);
     uint64_t rawLink = 0;
-    if (!RCRead64(bucketAddr, &rawLink, error,
-                  @"PID hash bucket")) return NO;
+    NSError *chainError = nil;
+    if (!RCRead64(bucketAddr, &rawLink, &chainError,
+                  @"PID hash bucket")) {
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND pid_hash_bucket_failed bucket=0x%016llx err=%@ fallback=allproc",
+              (unsigned long long)bucketAddr,
+              chainError.localizedDescription ?: @"?");
+        goto allproc;
+    }
     for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
         uint64_t link = RCPointerForAccess(rawLink);
         RCLog(gRCProcFindLogger,
@@ -925,8 +959,14 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
         if (!RCIsKernelPointer(link) || link < o->proc_pid_hash_link) break;
         uint64_t proc = link - o->proc_pid_hash_link;
         uint32_t pid = UINT32_MAX;
-        if (!RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
-            return NO;
+        chainError = nil;
+        if (!RCRead32(proc + o->proc_pid, &pid, &chainError,
+                      @"proc.p_pid")) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND pid_hash_chain_read_failed wanted=%d chain=%u proc=0x%016llx err=%@ fallback=allproc",
+                  wanted, chain, (unsigned long long)proc,
+                  chainError.localizedDescription ?: @"?");
+            break;
         }
         if (pid == (uint32_t)wanted) {
             RCDeriveProcTaskOffset(proc);
@@ -935,9 +975,17 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
                   wanted, (unsigned long long)proc, (unsigned long long)link,
                   chain);
             *procOut = proc;
+            if (error) *error = nil;
             return YES;
         }
-        if (!RCRead64(link, &rawLink, error, @"PID hash next")) return NO;
+        chainError = nil;
+        if (!RCRead64(link, &rawLink, &chainError, @"PID hash next")) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND pid_hash_next_failed wanted=%d chain=%u link=0x%016llx err=%@ fallback=allproc",
+                  wanted, chain, (unsigned long long)link,
+                  chainError.localizedDescription ?: @"?");
+            break;
+        }
     }
     /* The runtime-verified allproc walk. */
 allproc:
@@ -1552,7 +1600,7 @@ BOOL krw_duo_signal_layout_probe(krw_log_block_t logger, NSError **error) {
     BOOL firstInstalled = NO, secondInstalled = NO;
     BOOL sessionOpen = NO, passed = NO;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus, [NSString stringWithFormat:
             @"signal layout bulk session failed: %@",
@@ -1821,7 +1869,7 @@ BOOL RCRejectedBroadSignalInjectionProbe(krw_log_block_t logger,
     atomic_store_explicit(&gRCDuoSignalInjectionCount, 0,
                           memory_order_relaxed);
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus, [NSString stringWithFormat:
             @"signal injection bulk session failed: %@",
@@ -2045,7 +2093,7 @@ BOOL krw_duo_signal_injection_probe(krw_log_block_t logger, NSError **error) {
     }
     actionInstalled = YES;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus, [NSString stringWithFormat:
             @"signal offset bulk session failed: %@",
@@ -2252,7 +2300,7 @@ BOOL krw_duo_signal_park_probe(krw_log_block_t logger, NSError **error) {
     uint64_t armedField[RCSignalFieldCount] = {0};
     unsigned writtenFields = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus, [NSString stringWithFormat:
             @"signal park bulk session failed: %@",
@@ -2534,7 +2582,7 @@ BOOL krw_duo_signal_address_probe(krw_log_block_t logger, NSError **error) {
     uint32_t selfSlide = 0, targetSlide = 0;
     intptr_t trampolineSlide = 0, getpidSlide = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus, [NSString stringWithFormat:
             @"signal address bulk session failed: %@",
@@ -2787,7 +2835,7 @@ BOOL krw_duo_signal_self_call_probe(krw_log_block_t logger, NSError **error) {
     uint64_t armedField[RCSignalFieldCount] = {0};
     unsigned writtenFields = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"self signal call bulk session failed");
@@ -2946,7 +2994,7 @@ BOOL krw_duo_signal_setcontext_self_probe(krw_log_block_t logger,
         return NO;
     }
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         if (error) *error = RCError(beginStatus,
             @"setcontext signal bulk session failed");
@@ -3085,7 +3133,7 @@ static BOOL RCTaskEntryBridge(mach_port_t *taskPort,
     kern_return_t sendKR = KERN_FAILURE, receiveKR = KERN_FAILURE;
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"task entry bridge bulk read begin failed");
@@ -3336,7 +3384,7 @@ BOOL krw_duo_task_for_pid_policy_probe(mach_port_t *taskPort,
     kern_return_t nameKR = KERN_FAILURE;
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"credential bridge bulk read begin failed");
@@ -3575,7 +3623,7 @@ BOOL krw_duo_kmsg_port_bridge_probe(krw_log_block_t logger,
     BOOL passed = NO;
     CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             [NSString stringWithFormat:@"bulk read begin failed: %@",
@@ -3784,7 +3832,7 @@ BOOL krw_duo_signal_direct_pause_probe(krw_log_block_t logger,
     uint64_t armedField[RCSignalFieldCount] = {0};
     unsigned writtenFields = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"direct signal pause bulk session failed");
@@ -3978,7 +4026,7 @@ BOOL krw_duo_signal_direct_pause_inspect(krw_log_block_t logger,
     uint64_t targetProc = 0;
     unsigned traversed = 0, parkedCount = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"direct pause inspect bulk session failed");
@@ -4159,7 +4207,7 @@ RCRetiredSignalSavedStateJOPGetpidProbe(krw_log_block_t logger,
         goto cleanup;
     }
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"saved-state signal bulk session failed");
@@ -4653,7 +4701,7 @@ BOOL krw_duo_signal_saved_state_getpid_probe(krw_log_block_t logger,
             @"missing or invalid --rc-target-pid argument");
         goto cleanup;
     }
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"signal-frame bulk session failed");
@@ -5419,7 +5467,7 @@ static BOOL RCPmapAliasExactProbe(krw_log_block_t logger,
     BOOL deepWalk = [NSProcessInfo.processInfo.arguments
         containsObject:@"--rc-pmap-alias-deep"];
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"exact pmap alias bulk session failed");
@@ -5671,7 +5719,7 @@ BOOL krw_duo_pmap_alias_probe(krw_log_block_t logger, NSError **error) {
     uint32_t selectedMapPmapOffset = UINT32_MAX;
     unsigned candidates = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus,
             @"pmap alias bulk session failed");
@@ -5910,7 +5958,7 @@ BOOL krw_duo_signal_call_probe(krw_log_block_t logger, NSError **error) {
     uint64_t armedField[RCSignalFieldCount] = {0};
     unsigned writtenFields = 0;
 
-    int beginStatus = krw_kread_bulk_session_begin();
+    int beginStatus = RCSharedBulkSessionBegin();
     if (beginStatus != KRWStatusOK) {
         operationError = RCError(beginStatus, [NSString stringWithFormat:
             @"signal call bulk session failed: %@",

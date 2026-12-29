@@ -581,10 +581,9 @@ final class AppModel: ObservableObject {
                 // verdict at all (never after an explicit ERR, which could
                 // otherwise restart a SpringBoard that already came back).
                 do {
-                    if try TCInjector.shared().respringSpringBoard() {
-                        ok = true
-                        detail = "SpringBoard restart requested"
-                    }
+                    try TCInjector.shared().respringSpringBoard()
+                    ok = true
+                    detail = "SpringBoard restart requested"
                 } catch {
                     if detail.isEmpty {
                         detail = (error as NSError).localizedDescription

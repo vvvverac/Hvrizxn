@@ -1,6 +1,6 @@
 # Hvrizxn
 
-Meet Hvrizxn: a semi-jailbreak, trying to maximize as much as possible. Hvrizxn is NOT a full traditional jailbreak; think of it as a semi-jailbreak but taken seriously. It is based on the recent Terminus exploit by the Terminus team (0xjohnny, @ecc521, forcequit, htrowii, weezerOSINT, and contributors), primarily being tested on iPhone 13 Pro on iOS 27.0.1, so I can't say if it definitely works on some iPhone 15 or some iPhone 12. Terminus supports all devices running iOS 27.0.1–27.2.1. However supported doesn't mean it will work. Basically, download the .ipa in the releases and enjoy.
+Meet Hvrizxn: a semi-jailbreak, trying to maximize as much as possible. Hvrizxn is NOT a full traditional jailbreak; think of it as a semi-jailbreak but taken seriously. It is based on the recent Terminus exploit by the Terminus team (0xjohnny, @ecc521, forcequit, htrowii, weezerOSINT, and contributors), primarily being tested on iPhone 13 Pro on iOS 27.0.1. An iPhone 15-family port for 24A446 (iPhone15,4 / 15,5 / 16,1 / 16,2) has been added in source form only - see PORT_NOTES.md - and is not yet device-tested, so I still can't say it definitely works on an iPhone 15. Terminus supports all devices running iOS 27.0.1–27.2.1. However supported doesn't mean it will work. Basically, download the .ipa in the releases and enjoy.
 
 ## What it is
 

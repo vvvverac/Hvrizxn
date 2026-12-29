@@ -121,7 +121,18 @@ static BOOL RCIsOldKernelVALayout(void) {
     KRWDuoRemoteCallTarget target = KRWDuoRemoteCallCurrentTarget();
     return target == KRWDuoRemoteCallTarget24A446H18Phone16 ||
         target == KRWDuoRemoteCallTarget24A446A15 ||
+        target == KRWDuoRemoteCallTarget24A446A16 ||
         target == KRWDuoRemoteCallTarget24B156A13;
+}
+/* iPhone14,2 (A15) and iPhone15,4 / iPhone15,5 (A16) share the 24A446
+ * thread layout (ROP/JOP keys at 0x1c8/0x1d0, thread state at 0x1f0), so the
+ * RemoteCall tuning that was validated on A15 applies to the A16 targets as
+ * well.  H18Phone16 deliberately stays out of this helper: it has not been
+ * validated on those machines. */
+static BOOL RCIsA15OrA16Target(void) {
+    KRWDuoRemoteCallTarget target = KRWDuoRemoteCallCurrentTarget();
+    return target == KRWDuoRemoteCallTarget24A446A15 ||
+        target == KRWDuoRemoteCallTarget24A446A16;
 }
 static uint64_t RCVAMask(void) {
     return RCIsOldKernelVALayout() ? 0x7fffffffffULL : kDuoVAMask;
@@ -1326,7 +1337,7 @@ static void RCDiscoverA13TaskSharedSlideOffset(uint64_t selfTask,
                                                krw_log_block_t logger) {
     KRWDuoRemoteCallTarget target = KRWDuoRemoteCallCurrentTarget();
     if ((target != KRWDuoRemoteCallTarget24B156A13 &&
-         target != KRWDuoRemoteCallTarget24A446A15) ||
+         !RCIsA15OrA16Target()) ||
         TerminusResolvedTaskSharedSlideOffset != 0 ||
         !RCIsKernelPointer(selfTask) || !RCIsKernelPointer(targetTask)) {
         return;
@@ -6707,7 +6718,7 @@ static BOOL RCPrepareCrossProcessExceptionReply(
         return NO;
     }
     BOOL fastGeneral =
-        KRWDuoRemoteCallCurrentTarget() == KRWDuoRemoteCallTarget24A446A15 &&
+        RCIsA15OrA16Target() &&
         [phase hasPrefix:@"general-session:"];
     // The observed write already proves the reply-options store is visible in
     // the bulk cache. On the A15 general-session path let ANE unloads drain
@@ -9238,7 +9249,7 @@ static BOOL RCDuoRemoteDispatch(
     BOOL valid = next.exception == EXC_BAD_ACCESS && next.codeCount >= 2 &&
         next.code[1] == UINT64_C(0x401);
     BOOL quietGeneral =
-        KRWDuoRemoteCallCurrentTarget() == KRWDuoRemoteCallTarget24A446A15 &&
+        RCIsA15OrA16Target() &&
         [label hasPrefix:@"general-session:"];
     if (!quietGeneral) {
         RCLog(logger,
@@ -10821,11 +10832,12 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay, BOOL runFiveIcon,
                 @"SpringBoard has no non-main target thread");
             goto cleanup;
         }
-        if (KRWDuoRemoteCallCurrentTarget() ==
-                KRWDuoRemoteCallTarget24A446A15) {
+        if (RCIsA15OrA16Target()) {
             // The second list thread can be blocked in an indefinite kernel
             // wait, so AST_GUARD is never consumed and the first-exception
-            // wait times out. Prefer a runnable non-main thread.
+            // wait times out. Prefer a runnable non-main thread.  The state
+            // word at thread+0x1f0 is shared by the A15 and A16 24A446
+            // layouts.
             uint64_t listHead = targetTask + o->task_threads;
             uint64_t cur = firstThread;
             uint64_t prev = listHead;

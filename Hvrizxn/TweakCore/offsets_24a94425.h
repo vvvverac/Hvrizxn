@@ -282,6 +282,7 @@ typedef enum {
     KRWDuoRemoteCallTarget24A446H18,
     KRWDuoRemoteCallTarget24A446H18Phone16,
     KRWDuoRemoteCallTarget24A446A15,
+    KRWDuoRemoteCallTarget24A446A16,
     KRWDuoRemoteCallTarget24B156A13,
 } KRWDuoRemoteCallTarget;
 
@@ -316,9 +317,18 @@ static inline KRWDuoRemoteCallTarget KRWDuoRemoteCallCurrentTarget(void)
                     KRWDuoSystemValueEquals("hw.machine", "iPhone18,2")) &&
                    KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
             target = KRWDuoRemoteCallTarget24A446H18;
-        } else if (KRWDuoSystemValueEquals("hw.machine", "iPhone16,2") &&
+        } else if ((KRWDuoSystemValueEquals("hw.machine", "iPhone16,2") ||
+                    KRWDuoSystemValueEquals("hw.machine", "iPhone16,1")) &&
                    KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
+            // iPhone16,1 (15 Pro) and iPhone16,2 (15 Pro Max) share the same
+            // H16 kernel layout on 24A446; only the machine string differs.
             target = KRWDuoRemoteCallTarget24A446H18Phone16;
+        } else if ((KRWDuoSystemValueEquals("hw.machine", "iPhone15,4") ||
+                    KRWDuoSystemValueEquals("hw.machine", "iPhone15,5")) &&
+                   KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
+            // iPhone15,4 (15) and iPhone15,5 (15 Plus) share the A16 / H11
+            // kernel layout on 24A446.
+            target = KRWDuoRemoteCallTarget24A446A16;
         } else if (KRWDuoSystemValueEquals("hw.machine", "iPhone14,2") &&
                    KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
             target = KRWDuoRemoteCallTarget24A446A15;
@@ -445,18 +455,85 @@ KRWDuoRemoteCallOffsetsForCurrentTarget(void)
         }
         return &offsets;
     }
+    if (target == KRWDuoRemoteCallTarget24A446A16) {
+        static dispatch_once_t once;
+        static KRWDuoRemoteCallOffsets offsets;
+        dispatch_once(&once, ^{
+            offsets = kKRWDuoRemoteCallOffsets24A94425;
+            /* iPhone15,4 (15) / iPhone15,5 (15 Plus) on 24A446.
+             * Same 24A446 A16 / H11 kernel layout as iPhone14,2 on this build
+             * (the two signed profiles agree on every proc/task/thread field
+             * and differ only in kernel data addresses).
+             * allproc is the exact signed-profile value.  Like the validated
+             * iPhone14,2 builder, pid_hash_descriptor stays 0 so PID lookup
+             * uses the allproc walk rather than the unvalidated SMR hash
+             * (the lara profile lists the hash candidate
+             * 0xfffffff00af97108 if that path is ever needed).  The thread
+             * layout is the 0xfffffff... 39-bit layout: fields from
+             * thread_rop_pid onward sit 0x10 lower than the 24A94425 base,
+             * and the ROP/JOP keys are at 0x1c8/0x1d0, not 0x1d0/0x1d8. */
+            offsets.allproc = UINT64_C(0xfffffff00af58180);
+            offsets.pid_hash_descriptor = 0;
+            offsets.platform_task_policy = 0;
+            offsets.proc_list_next = 0x0;
+            offsets.proc_ro = 0x18;
+            offsets.proc_ro_ucred = 0x30;
+            offsets.proc_pid = 0x60;
+            offsets.proc_name = 0x56d;
+            offsets.proc_task = 0x768;
+            offsets.proc_pid_hash_link = 0xa0;
+            offsets.task_threads = 0x50;
+            offsets.task_map = 0x28;
+            offsets.task_itk_space = 0x310;
+            offsets.task_exc_guard = 0x614;
+            offsets.task_shared_region_slide = 0x644;
+            offsets.vm_map_pmap = 0x58;
+            offsets.thread_task_threads = 0x400;
+            offsets.thread_t_tro = 0x410;
+            offsets.thread_options = 0xc8;
+            offsets.thread_machine_flags = 0x100;
+            offsets.thread_control_port = 0x448;
+            offsets.thread_machine_user_state = 0x108;
+            offsets.thread_machine_kstackptr = 0x150;
+            offsets.thread_machine_cpu_data = 0x1b8;
+            offsets.thread_rop_pid = 0x1c8;
+            offsets.thread_jop_pid = 0x1d0;
+            offsets.thread_mutex_lck_mtx_data = 0x438;
+            offsets.thread_ctid = 0x4e8;
+            offsets.thread_mach_exc_os_reason = 0x3b0;
+            offsets.thread_mach_exc_type = 0x3b4;
+            offsets.thread_mach_exc_code = 0x3b8;
+            offsets.thread_mach_exc_subcode = 0x3c0;
+            offsets.thread_ipc_active = 0x42b;
+            offsets.thread_ast = 0x42c;
+            offsets.thread_size = 0x5d0;
+            offsets.thread_zone_element_size = 0x7d0;
+        });
+        if (TerminusResolvedTaskSharedSlideOffset) {
+            offsets.task_shared_region_slide =
+                TerminusResolvedTaskSharedSlideOffset;
+        }
+        return &offsets;
+    }
     if (target == KRWDuoRemoteCallTarget24A446H18Phone16) {
         static dispatch_once_t once;
         static KRWDuoRemoteCallOffsets offsets;
         dispatch_once(&once, ^{
             offsets = kKRWDuoRemoteCallOffsets24A94425;
-            /* iPhone16,2 / 24A446.  The 24A446 AppleH16ANEInterface kext is
-             * the H18-layout kext shared with the iPhone18,1 port, so the H18
-             * thread geometry applies.  allproc follows the host_statistics64
-             * data window; pid_hash is the matching 24A446 data slot.
+            /* iPhone16,2 (15 Pro Max) / iPhone16,1 (15 Pro) on 24A446.
+             * Both machines share one H16 kernel; only the machine string
+             * differs between them.  The 24A446 AppleH16ANEInterface kext
+             * uses the H18 carrier geometry (read x26 at 237/238, zero store
+             * x29 at 105/106, link 0x2710), so the H18 thread geometry
+             * applies.  allproc and pid_hash_descriptor are the exact
+             * signed-profile values for this build; the base 24A94425
+             * thread ROP/JOP keys (0x1d0/0x1d8) and user state (0x110) are
+             * wrong for it - both the signed profile and the offsets
+             * database place them at 0x1c8/0x1d0 and 0x108 (same as
+             * iPhone14,2 / iPhone15,4 on 24A446).
              * platform_task_policy is still a placeholder for the kldsym
              * resolve step and must be filled before the overlay path succeeds. */
-            offsets.allproc = UINT64_C(0xfffffff00b31da48);
+            offsets.allproc = UINT64_C(0xfffffff00b364580);
             offsets.pid_hash_descriptor = UINT64_C(0xfffffff00b3a4208);
             offsets.platform_task_policy = 0;
             /* iPhone16,2 / 24A446 proc layout (xnu-8792/modern order):
@@ -477,8 +554,11 @@ KRWDuoRemoteCallOffsetsForCurrentTarget(void)
              * table: task_threads 0x400 (prev at 0x408, observed pointing at
              * task+0x50), t_tro 0x410. */
             offsets.thread_control_port = 0x448;
+            offsets.thread_machine_user_state = 0x108;
             offsets.thread_t_tro = 0x410;
             offsets.thread_task_threads = 0x400;
+            offsets.thread_rop_pid = 0x1c8;
+            offsets.thread_jop_pid = 0x1d0;
             offsets.thread_mutex_lck_mtx_data = 0x438;
             offsets.thread_ctid = 0x4e8;
             offsets.thread_ipc_active = 0x42b;

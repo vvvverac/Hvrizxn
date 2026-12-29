@@ -251,8 +251,13 @@ static BOOL UsesComposedExactWrite(const KRWTargetProfile *profile) {
 }
 
 static BOOL ProfileAcceptsCompletedModelLoad(const KRWTargetProfile *profile) {
+    // H16 carrier family (iPhone16,1 / iPhone16,2 on 24A446): one shared
+    // kernel and signed plan, so both accept a completed load here.  The A16
+    // (iPhone15,4 / iPhone15,5) and A15 profiles stay on the pinned
+    // post-store-reject path, matching their signed plans.
     return profile && profile->machine &&
-        strcmp(profile->machine, "iPhone16,2") == 0;
+        (strcmp(profile->machine, "iPhone16,2") == 0 ||
+         strcmp(profile->machine, "iPhone16,1") == 0);
 }
 
 static NSString *ComposedExactWriteRoute(const KRWTargetProfile *profile) {

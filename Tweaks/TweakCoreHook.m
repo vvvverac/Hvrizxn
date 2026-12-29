@@ -88,7 +88,7 @@ static NSString *TCInjectionListForExecutable(NSString *executable) {
         }
         NSString *dylib = entry[@"path"];
         if (allow && [dylib isKindOfClass:NSString.class] &&
-            [[NSFileManager.defaultManager fileExistsAtPath:dylib] boolValue]) {
+            [NSFileManager.defaultManager fileExistsAtPath:dylib]) {
             [list addObject:dylib];
         }
     }

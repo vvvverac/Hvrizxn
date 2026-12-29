@@ -17,7 +17,10 @@ jobs:
           set -euo pipefail
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
-          PREFIX="$RUNNER_TEMP/xcodegen-prefix" bash "$RUNNER_TEMP/xcodegen-dist/xcodegen/install.sh"
+          PREFIX="$RUNNER_TEMP/xcodegen-prefix"
+          mkdir -p "$PREFIX"
+          PREFIX="$PREFIX" bash "$RUNNER_TEMP/xcodegen-dist/xcodegen/install.sh"
+          ls "$PREFIX/share/xcodegen/SettingPresets" >/dev/null
           echo "$RUNNER_TEMP/xcodegen-prefix/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/xcodegen-prefix/bin/xcodegen" --version
       - name: Generate Xcode project
@@ -32,6 +35,7 @@ jobs:
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
           APP="build/DerivedData/Build/Products/Release-iphoneos/Hvrizxn.app"
+          cp Hvrizxn/Resources/Terminus/*.hwx "$APP/"
           rm -rf build/Payload && mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           (cd build && rm -f Hvrizxn.ipa hvrizxn-version-1.ipa && zip -qry hvrizxn-version-1.ipa Payload && ln -s hvrizxn-version-1.ipa Hvrizxn.ipa)

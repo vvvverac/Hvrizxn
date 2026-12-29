@@ -1,5 +1,6 @@
 #import "TCProcess.h"
 #import "TCKernel.h"
+#import "duo_milestone.h"
 #import "offsets_24a94425.h"
 
 // Process layout comes from the active target's RemoteCall offset table in
@@ -16,6 +17,15 @@ typedef struct {
     uint32_t task;
     uint32_t next;
 } TCProcLayout;
+
+// Kernel list pointers (allproc.lh_first, proc.p_list.le_next) carry the
+// arm64e ptrauth/tag bits in memory.  Reading p_pid at the tagged value fails
+// and the walk silently produced zero processes; every pointer read from the
+// list goes through the same canonicalizer the Duo remote-call code uses.
+static uint64_t TCProcCanonicalPointer(uint64_t raw) {
+    if (!raw) return 0;
+    return RCDuoWorkerCanonicalizePointer(raw);
+}
 
 // Returns a zeroed layout when the running machine/build has no RemoteCall
 // target (the app then never touches kernel memory from here).
@@ -104,7 +114,7 @@ typedef struct {
     if (!kernel.ready || !head) return out;
     TCProcLayout layout = TCProcLayoutForCurrentTarget();
     if (!layout.pid) return out;
-    uint64_t proc = [kernel read64OrZero:head];
+    uint64_t proc = TCProcCanonicalPointer([kernel read64OrZero:head]);
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t pid = [kernel read32OrZero:proc + layout.pid];
         if (pid > 1) {
@@ -116,11 +126,69 @@ typedef struct {
             info.uid = [self uidForPID:(pid_t)pid];
             if ([self isAllowedTarget:info]) [out addObject:info];
         }
-        uint64_t next = [kernel read64OrZero:proc + layout.next];
+        uint64_t next = TCProcCanonicalPointer([kernel read64OrZero:proc + layout.next]);
         if (!next || next == proc) break;
         proc = next;
     }
     return out;
+}
+
+- (NSArray<NSString *> *)diagnoseAllprocWalk {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    TCKernel *kernel = TCKernel.shared;
+    TCProcLayout layout = TCProcLayoutForCurrentTarget();
+    uint64_t head = self.allprocAddress;
+    [lines addObject:[NSString stringWithFormat:
+        @"walk layout pid=0x%x name=0x%x task=0x%x next=0x%x",
+        layout.pid, layout.name, layout.task, layout.next]];
+    if (!kernel.ready || !head) {
+        [lines addObject:[NSString stringWithFormat:
+            @"walk skipped ready=%d head=0x%llx", kernel.ready ? 1 : 0, head]];
+        return lines;
+    }
+    uint64_t rawHead = 0;
+    BOOL readOK = [kernel read64:head value:&rawHead];
+    uint64_t proc = readOK ? TCProcCanonicalPointer(rawHead) : 0;
+    [lines addObject:[NSString stringWithFormat:
+        @"walk head=0x%llx readOK=%d raw=0x%016llx canonical=0x%llx",
+        head, readOK ? 1 : 0, rawHead, proc]];
+    NSString *stop = proc ? @"limit-or-list-end"
+        : (readOK ? @"head-not-a-kernel-pointer" : @"head-read-failed");
+    unsigned count = 0;
+    for (unsigned i = 0; proc && i < 4096; ++i) {
+        uint32_t pid = 0;
+        BOOL pidOK = [kernel readAddress:proc + layout.pid
+                                  buffer:&pid size:sizeof(pid)];
+        NSString *name = pidOK ? [self nameAtProc:proc offset:layout.name] : @"";
+        uid_t uid = pidOK ? [self uidForPID:(pid_t)pid] : (uid_t)-1;
+        TCProcessInfo *probe = [TCProcessInfo new];
+        probe.pid = (pid_t)pid;
+        probe.procAddress = proc;
+        probe.name = name ?: @"";
+        probe.uid = uid;
+        BOOL allowed = pidOK && [self isAllowedTarget:probe];
+        if (i < 10) {
+            [lines addObject:[NSString stringWithFormat:
+                @"walk[%u] proc=0x%llx pid=%d pidOK=%d name=%@ uid=%d allowed=%d",
+                i, proc, (int)pid, pidOK ? 1 : 0,
+                name.length ? name : @"?", (int)uid, allowed ? 1 : 0]];
+        }
+        count++;
+        uint64_t rawNext = 0;
+        if (![kernel read64:proc + layout.next value:&rawNext]) {
+            stop = @"next-read-failed";
+            break;
+        }
+        if (!rawNext) { stop = @"next-null"; break; }
+        uint64_t next = TCProcCanonicalPointer(rawNext);
+        if (!next) { stop = @"next-not-a-kernel-pointer"; break; }
+        if (next == proc) { stop = @"next-self-loop"; break; }
+        proc = next;
+    }
+    if (count >= 4096) stop = @"iteration-limit";
+    [lines addObject:[NSString stringWithFormat:@"walk done entries=%u stop=%@",
+        count, stop]];
+    return lines;
 }
 
 - (nullable TCProcessInfo *)processForPID:(pid_t)pid {
@@ -129,7 +197,7 @@ typedef struct {
     if (!kernel.ready || !head || pid <= 1) return nil;
     TCProcLayout layout = TCProcLayoutForCurrentTarget();
     if (!layout.pid) return nil;
-    uint64_t proc = [kernel read64OrZero:head];
+    uint64_t proc = TCProcCanonicalPointer([kernel read64OrZero:head]);
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t found = [kernel read32OrZero:proc + layout.pid];
         if ((pid_t)found == pid) {
@@ -141,7 +209,7 @@ typedef struct {
             info.uid = [self uidForPID:pid];
             return info;
         }
-        uint64_t next = [kernel read64OrZero:proc + layout.next];
+        uint64_t next = TCProcCanonicalPointer([kernel read64OrZero:proc + layout.next]);
         if (!next || next == proc) break;
         proc = next;
     }

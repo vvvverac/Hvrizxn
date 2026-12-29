@@ -355,6 +355,17 @@ int krw_kreadbuf(uint64_t address, void *output, size_t size) {
     }
 }
 
+BOOL krw_kread_bulk_session_is_active(void) {
+    NSRecursiveLock *lock = GlobalLock();
+    [lock lock];
+    @try {
+        return gContext != nil && gContext.ready &&
+            gContext.isBulkReadSessionActive;
+    } @finally {
+        [lock unlock];
+    }
+}
+
 int krw_kread_bulk_session_begin(void) {
     uint64_t start = mach_absolute_time();
     NSRecursiveLock *lock = GlobalLock();

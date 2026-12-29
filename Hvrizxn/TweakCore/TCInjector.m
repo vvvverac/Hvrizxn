@@ -33,6 +33,7 @@ BOOL TCInjectorRespringNeedsWatcherExit(void) {
     NSMutableDictionary<NSString *, NSNumber *> *_failedKeys;
     NSLock *_injectedLock;
 }
+- (nullable NSString *)remoteDlerrorText;
 @end
 
 @implementation TCInjector
@@ -54,12 +55,42 @@ BOOL TCInjectorRespringNeedsWatcherExit(void) {
     return self;
 }
 
+// Fallback used only when the app bundle's Info.plist cannot be read from
+// this sandbox (another app's container is normally off limits). Keys are
+// executable names, values are CFBundleIdentifier strings.
+static NSDictionary<NSString *, NSString *> *TCFallbackBundleIDs(void) {
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"SpringBoard": @"com.apple.springboard",
+            @"Preferences": @"com.apple.Preferences",
+            @"MobileSMS": @"com.apple.MobileSMS",
+            @"MobileMail": @"com.apple.mobilemail",
+            @"MobileNotes": @"com.apple.mobilenotes",
+            @"MobileSlideShow": @"com.apple.mobileslideshow",
+            @"MobilePhone": @"com.apple.mobilephone",
+            @"MobileCal": @"com.apple.mobilecal",
+            @"MobileTimer": @"com.apple.mobiletimer",
+            @"MobileAddressBook": @"com.apple.MobileAddressBook",
+            @"Maps": @"com.apple.Maps",
+            @"Health": @"com.apple.Health",
+            @"AppStore": @"com.apple.AppStore",
+            @"Music": @"com.apple.Music",
+            @"Camera": @"com.apple.camera",
+            @"Reminders": @"com.apple.reminders",
+        };
+    });
+    return map;
+}
+
 - (nullable NSString *)bundleIDForExecutablePath:(NSString *)execPath {
     NSString *infoPath = [[execPath stringByDeletingLastPathComponent]
         stringByAppendingPathComponent:@"Info.plist"];
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
-    return [info[@"CFBundleIdentifier"] isKindOfClass:NSString.class]
-        ? info[@"CFBundleIdentifier"] : nil;
+    if ([info[@"CFBundleIdentifier"] isKindOfClass:NSString.class])
+        return info[@"CFBundleIdentifier"];
+    return TCFallbackBundleIDs()[execPath.lastPathComponent];
 }
 
 - (nullable NSString *)executablePathForPID:(pid_t)pid {
@@ -103,6 +134,25 @@ BOOL TCInjectorRespringNeedsWatcherExit(void) {
     NSString *dest = [[TCVirtualFS.shared.rootPath
         stringByAppendingPathComponent:@"Shims"] stringByAppendingPathComponent:name];
     return dest;
+}
+
+// Reads the target's last dlerror() text. Must be called while a Duo general
+// session for the target is active.
+- (nullable NSString *)remoteDlerrorText {
+    uint64_t textPtr = 0;
+    NSError *callError = nil;
+    if (!krw_duo_general_call_name("dlerror", NULL, &textPtr, &callError) || !textPtr)
+        return nil;
+    char buf[512] = {0};
+    if (!krw_duo_general_read(textPtr, buf, sizeof(buf) - 1, &callError))
+        return nil;
+    buf[sizeof(buf) - 1] = '\0';
+    NSString *text = [NSString stringWithUTF8String:buf];
+    text = [text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length > 320)
+        text = [[text substringToIndex:320] stringByAppendingString:@"…"];
+    return text.length ? text : nil;
 }
 
 - (BOOL)injectDylibAtPath:(NSString *)path
@@ -182,11 +232,23 @@ BOOL TCInjectorRespringNeedsWatcherExit(void) {
                                   &operationError)) {
             uint64_t dlArgs[8] = {remoteString, 2 /* RTLD_NOW */, 0, 0, 0, 0, 0, 0};
             uint64_t handle = 0;
-            ok = krw_duo_general_call_name("dlopen", dlArgs, &handle,
-                                           &operationError) && handle != 0;
-            if (!ok && !operationError)
-                operationError = TCInjectError(6,
-                    @"target dlopen returned NULL (missing/invalid dylib)");
+            NSError *dlError = nil;
+            BOOL called = krw_duo_general_call_name("dlopen", dlArgs, &handle,
+                                                    &dlError);
+            ok = called && handle != 0;
+            if (!ok) {
+                if (called && handle == 0) {
+                    // Ask the target dyld why it refused the library: the
+                    // text tells sandbox denials apart from code-signing or
+                    // architecture problems.
+                    NSString *reason = [self remoteDlerrorText];
+                    operationError = TCInjectError(6, reason.length
+                        ? [NSString stringWithFormat:@"target dlopen: %@", reason]
+                        : @"target dlopen returned NULL (missing/invalid dylib)");
+                } else {
+                    operationError = dlError ?: operationError;
+                }
+            }
         }
     }
 
@@ -282,6 +344,11 @@ BOOL TCInjectorRespringNeedsWatcherExit(void) {
     [_injectedLock lock];
     _failedKeys[key] = @(CFAbsoluteTimeGetCurrent());
     [_injectedLock unlock];
+}
+
+- (BOOL)processWasInjected:(TCProcessInfo *)proc {
+    NSString *key = [NSString stringWithFormat:@"%d:%@", proc.pid, proc.name];
+    return [self isInjectedKey:key];
 }
 
 - (void)resetInjectedProcessTracking {

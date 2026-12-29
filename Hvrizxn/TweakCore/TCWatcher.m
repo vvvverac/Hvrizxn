@@ -200,6 +200,26 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
             [NSFileManager.defaultManager fileExistsAtPath:path] ? 1 : 0,
             TCWatcherDescribeFilter(entry[@"filter"])]];
     }
+    // Every .dylib actually present under the payload rootfs, whether or not
+    // the registry picked it up, plus a note when a package only carries
+    // theme assets (no injectable code at all).
+    NSMutableArray<NSString *> *rootfsDylibs = [NSMutableArray array];
+    NSDirectoryEnumerator *dylibEnum = [NSFileManager.defaultManager
+        enumeratorAtPath:fs.rootfsPath];
+    for (NSString *rel in dylibEnum) {
+        if ([rel.pathExtension isEqualToString:@"dylib"])
+            [rootfsDylibs addObject:rel];
+    }
+    [lines addObject:[NSString stringWithFormat:@"rootfsDylibs=%lu",
+        (unsigned long)rootfsDylibs.count]];
+    NSUInteger listed = 0;
+    for (NSString *rel in rootfsDylibs) {
+        if (listed++ >= 12) {
+            [lines addObject:@"  dylib …"];
+            break;
+        }
+        [lines addObject:[@"  dylib " stringByAppendingString:rel]];
+    }
     if (!kernel.isReady) {
         [lines addObject:@"KRW is not ready in this watcher; run Exploit first."];
         return [lines componentsJoinedByString:@"\n"];
@@ -208,6 +228,8 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
     NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
     [lines addObject:[NSString stringWithFormat:@"mobileProcesses=%lu",
         (unsigned long)procs.count]];
+    for (NSString *line in [TCProcess.shared diagnoseAllprocWalk])
+        [lines addObject:[@"  " stringByAppendingString:line]];
     TCProcessInfo *target = nil;
     for (TCProcessInfo *proc in procs) {
         @autoreleasepool {
@@ -233,6 +255,9 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
             @"--- live injection attempt into %@ (pid=%d, alreadyInjected=%d) ---",
             target.name, target.pid,
             [injector processWasInjected:target] ? 1 : 0]];
+        if (registry.count == 0) {
+            [lines addObject:@"  note: registry is empty, so there is nothing to load into the target (install a package that ships a .dylib with a Filter plist)"];
+        }
         NSMutableArray<NSString *> *attempt = [NSMutableArray array];
         NSError *injectError = nil;
         BOOL ok = [injector injectRegisteredTweaksIntoPID:target.pid

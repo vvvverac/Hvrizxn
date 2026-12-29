@@ -91,6 +91,24 @@ struct PackageManagerView: View {
                         LabeledContent("Rootless prefix", value: "/var/jb → rootfs/var/jb")
                         LabeledContent("Bulk session", value: TCKernel.shared().isReady ? "live" : "not running")
                     }
+                    Section {
+                        Button {
+                            model.runDiagnostics()
+                        } label: {
+                            HStack {
+                                Label("Run Tweak Diagnostics", systemImage: "stethoscope")
+                                Spacer()
+                                if model.isRunningDiagnostics {
+                                    ProgressView()
+                                }
+                            }
+                        }
+                        .disabled(model.isRunningDiagnostics)
+                    } header: {
+                        Text("Tweak Diagnostics")
+                    } footer: {
+                        Text("Shows the installed tweak dylibs and their filters, which running apps match them, and the exact error if TweakCore cannot inject into Settings (Preferences).")
+                    }
                 }
                 .navigationTitle("Sources")
                 .toolbar {
@@ -98,6 +116,10 @@ struct PackageManagerView: View {
                         Button("Refresh") { model.refreshRepositories() }
                     }
                 }
+            }
+            .sheet(isPresented: $model.showDiagnostics) {
+                DiagnosticsView()
+                    .environmentObject(model)
             }
             .tabItem { Label("Sources", systemImage: "globe") }
             .tag(1)

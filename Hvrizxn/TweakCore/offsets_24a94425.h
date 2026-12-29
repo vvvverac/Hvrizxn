@@ -464,16 +464,19 @@ KRWDuoRemoteCallOffsetsForCurrentTarget(void)
              * Same 24A446 A16 / H11 kernel layout as iPhone14,2 on this build
              * (the two signed profiles agree on every proc/task/thread field
              * and differ only in kernel data addresses).
-             * allproc is the exact signed-profile value.  Like the validated
-             * iPhone14,2 builder, pid_hash_descriptor stays 0 so PID lookup
-             * uses the allproc walk rather than the unvalidated SMR hash
-             * (the lara profile lists the hash candidate
-             * 0xfffffff00af97108 if that path is ever needed).  The thread
+             * allproc is the exact signed-profile value.  PID lookup uses
+             * the same smr_hash table as the validated iPhone16,1/16,2
+             * builder: the signed iPhone15,4 profile's
+             * carrier.socket_pid_hash_descriptor is 0xfffffff00af97108, the
+             * exact analogue of the 0xfffffff00b3a4208 descriptor used on
+             * the A18 Pro kernel.  RCResolveProcByPID validates the decoded
+             * shift/mask/table and falls back to the allproc walk when the
+             * descriptor does not decode cleanly.  The thread
              * layout is the 0xfffffff... 39-bit layout: fields from
              * thread_rop_pid onward sit 0x10 lower than the 24A94425 base,
              * and the ROP/JOP keys are at 0x1c8/0x1d0, not 0x1d0/0x1d8. */
             offsets.allproc = UINT64_C(0xfffffff00af58180);
-            offsets.pid_hash_descriptor = 0;
+            offsets.pid_hash_descriptor = UINT64_C(0xfffffff00af97108);
             offsets.platform_task_policy = 0;
             offsets.proc_list_next = 0x0;
             offsets.proc_ro = 0x18;

@@ -56,7 +56,7 @@ void TCTweakCoreWatcherLog(NSString *line) {
 }
 
 BOOL TCTweakCoreIsWatcherInvocation(void) {
-    return [[NSProcessInfo.processInfo.arguments containsObject:@"--tc-watcher"] boolValue];
+    return [NSProcessInfo.processInfo.arguments containsObject:@"--tc-watcher"];
 }
 
 static BOOL TCWatcherListen(int *listenerOut, NSError **error) {

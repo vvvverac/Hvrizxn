@@ -682,6 +682,16 @@ static uint64_t RCIOPointerForAccess(uint64_t raw) {
     return RCDuoWorkerCanonicalizePointer(raw);
 }
 
+// The watcher process shares one process-wide KRW bulk read session with the
+// TweakCore watcher thread, which keeps it open. The TRO script reuses an
+// already-active session instead of failing with "already open"; its end
+// calls really close it before the exact-write phases, and
+// TCKernel.readAddress reopens the watcher's session on its next read.
+static int RCIOWorkerBulkSessionBegin(void) {
+    if (krw_kread_bulk_session_is_active()) return KRWStatusOK;
+    return krw_kread_bulk_session_begin();
+}
+
 static BOOL RCIOWorkerRead64(uint64_t address, uint64_t *value,
                              const char *phase) {
     fprintf(stderr,
@@ -888,7 +898,7 @@ static BOOL RCIOWorkerTROScript(
     BOOL success = NO;
     BOOL readSessionOpen = NO;
     uint32_t failurePhase = 0;
-    status = krw_kread_bulk_session_begin();
+    status = RCIOWorkerBulkSessionBegin();
     if (status != KRWStatusOK) {
         fprintf(stderr,
             "RC DUO WORKER_IO script_read_session phase=stack begin=%d error=%s\n",
@@ -1009,7 +1019,7 @@ release_mutex:
         failurePhase = result.phase;
     result.phase = 5;
     if (!readSessionOpen) {
-        status = krw_kread_bulk_session_begin();
+        status = RCIOWorkerBulkSessionBegin();
         if (status == KRWStatusOK) {
             readSessionOpen = YES;
         } else {
@@ -1052,7 +1062,7 @@ release_mutex:
         "RC DUO WORKER_IO script_handoff status=%d mutex=0x%016llx\n",
         status, plan.dummyMutex);
     if (status != KRWStatusOK) goto complete;
-    status = krw_kread_bulk_session_begin();
+    status = RCIOWorkerBulkSessionBegin();
     if (status != KRWStatusOK) {
         fprintf(stderr,
             "RC DUO WORKER_IO script_read_session phase=handoff begin=%d error=%s\n",
@@ -1245,6 +1255,11 @@ void RCDuoWorkerIOServer(void) {
     BOOL usedCarrier = NO;
     BOOL terminalScript = NO;
     BOOL bulkSessionActive = NO;
+    // TweakCore's watcher keeps one process-wide bulk read session open and
+    // shares it with this worker thread. A read-session request then reuses
+    // that session instead of failing with "already open", and the matching
+    // end leaves it open for the watcher.
+    BOOL bulkSessionOwned = NO;
     for (;;) {
         RCDuoWorkerRequest request = {0};
         if (!RCIOTransfer(client, &request, sizeof(request), NO)) break;
@@ -1332,16 +1347,33 @@ void RCDuoWorkerIOServer(void) {
                 break;
             case RCDuoWorkerOpReadSessionBegin:
                 if (!request.address && !request.value && !request.length) {
-                    reply.status = krw_kread_bulk_session_begin();
-                    if (reply.status == KRWStatusOK)
+                    if (krw_kread_bulk_session_is_active()) {
+                        // Borrow the watcher's persistent session.
+                        reply.status = KRWStatusOK;
                         bulkSessionActive = YES;
+                        bulkSessionOwned = NO;
+                    } else {
+                        reply.status = krw_kread_bulk_session_begin();
+                        if (reply.status == KRWStatusOK) {
+                            bulkSessionActive = YES;
+                            bulkSessionOwned = YES;
+                        }
+                    }
                 }
                 break;
             case RCDuoWorkerOpReadSessionEnd:
                 if (!request.address && !request.value && !request.length) {
-                    reply.status = krw_kread_bulk_session_end();
-                    if (reply.status == KRWStatusOK)
-                        bulkSessionActive = NO;
+                    if (bulkSessionOwned) {
+                        reply.status = krw_kread_bulk_session_end();
+                        if (reply.status == KRWStatusOK) {
+                            bulkSessionActive = NO;
+                            bulkSessionOwned = NO;
+                        }
+                    } else {
+                        reply.status = KRWStatusOK;
+                        bulkSessionActive =
+                            krw_kread_bulk_session_is_active();
+                    }
                 }
                 break;
             case RCDuoWorkerOpClose:
@@ -1361,7 +1393,8 @@ void RCDuoWorkerIOServer(void) {
         if (!RCIOTransfer(client, &reply, sizeof(reply), YES)) break;
         if (request.operation == RCDuoWorkerOpClose) break;
     }
-    int sessionEnd = krw_kread_bulk_session_end();
+    int sessionEnd = bulkSessionOwned ? krw_kread_bulk_session_end()
+                                      : KRWStatusOK;
     if (sessionEnd != KRWStatusOK) {
         fprintf(stderr,
             "RC DUO WORKER_IO final_read_session_end=%d error=%s\n",

@@ -2,8 +2,12 @@
 #import "TCKernel.h"
 #import "duo_milestone.h"
 #import "offsets_24a94425.h"
+#import <dlfcn.h>
+#import <errno.h>
+#import <signal.h>
 #import <stdlib.h>
 #import <string.h>
+#import <unistd.h>
 
 // Process layout comes from the active target's RemoteCall offset table in
 // offsets_24a94425.h (allproc, proc_pid, proc_name, proc_task,
@@ -12,10 +16,35 @@
 // unknown machine/build yields allproc == 0 and process lookup stays off.
 enum { TCProcPIDTBSDINFO = 3 };
 // libproc is present on iOS, but its declarations are omitted from the
-// iPhoneOS SDK. proc_listallpids returns the list of running PIDs without
-// any kernel read; proc_pidinfo describes each one (name, uid).
+// iPhoneOS SDK. proc_pidinfo describes a pid (name, uid); proc_listallpids
+// lists pids, but the app sandbox refuses it on iOS 27 (it returned 0
+// processes on device), so pid discovery has non-libproc fallbacks below.
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
 extern int proc_listallpids(void *buffer, int buffersize);
+
+// SpringBoard's pid without libproc enumeration and without any kernel read:
+// SpringBoardServices answers it for the display identifier
+// com.apple.springboard. Returns -1 when the lookup is unavailable.
+static pid_t TCSpringBoardPIDFromServices(void) {
+    static dispatch_once_t once;
+    static int (*lookup)(CFStringRef, pid_t *);
+    dispatch_once(&once, ^{
+        void *framework = dlopen(
+            "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+            RTLD_LAZY | RTLD_LOCAL);
+        if (framework) {
+            lookup = (int (*)(CFStringRef, pid_t *))(void *)dlsym(
+                framework, "SBSProcessIDForDisplayIdentifier");
+        }
+    });
+    if (!lookup) return -1;
+    pid_t pid = 0;
+    int result = lookup((__bridge CFStringRef)@"com.apple.springboard", &pid);
+    if (pid > 1) return pid;
+    // Tolerate the variant ABI that returns the pid directly.
+    if (result > 1) return (pid_t)result;
+    return -1;
+}
 
 typedef struct {
     uint32_t pid;
@@ -163,13 +192,23 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
         return 0;
     }
     uint64_t descriptorAddress = o->pid_hash_descriptor + kernel.kernelSlide;
+    // The descriptor is fixed for a boot; cache it so repeated lookups cost
+    // one ANE window retarget less.
+    static uint64_t cachedSlide;
+    static uint64_t cachedDescriptor;
     uint64_t descriptor = 0;
-    if (![kernel read64:descriptorAddress value:&descriptor]) {
-        if (trace) [trace addObject:[NSString stringWithFormat:
-            @"hash descriptor FAILED addr=0x%llx err=%@",
-            descriptorAddress, kernel.lastReadError.length
-                ? kernel.lastReadError : @"unknown"]];
-        return 0;
+    if (cachedSlide == kernel.kernelSlide && cachedDescriptor != 0) {
+        descriptor = cachedDescriptor;
+    } else {
+        if (![kernel read64:descriptorAddress value:&descriptor]) {
+            if (trace) [trace addObject:[NSString stringWithFormat:
+                @"hash descriptor FAILED addr=0x%llx err=%@",
+                descriptorAddress, kernel.lastReadError.length
+                    ? kernel.lastReadError : @"unknown"]];
+            return 0;
+        }
+        cachedDescriptor = descriptor;
+        cachedSlide = kernel.kernelSlide;
     }
     unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
     uint64_t mask = UINT64_MAX >> shift;
@@ -245,22 +284,43 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     return 0;
 }
 
-- (NSArray<NSNumber *> *)allPIDs {
+// proc_listallpids when the sandbox allows it. Its two calls are stored in
+// separate buffers so the returned count form and the byte-count form both
+// work.
+- (NSArray<NSNumber *> *)libprocAllPIDs {
     NSMutableArray<NSNumber *> *out = [NSMutableArray array];
-    int bytes = proc_listallpids(NULL, 0);
-    int capacity = (bytes > 0 ? bytes : 0) + 4096;
-    if (capacity < 4096) capacity = 4096;
-    pid_t *pids = calloc(1, (size_t)capacity);
-    if (!pids) return @[];
-    int got = proc_listallpids(pids, capacity);
-    if (got > 0) {
-        int slots = capacity / (int)sizeof(pid_t);
-        for (int i = 0; i < slots; ++i) {
-            if (pids[i] > 0) [out addObject:@(pids[i])];
-        }
+    int count = proc_listallpids(NULL, 0);
+    if (count <= 0) return out;
+    int capacity = count + 64;
+    if (capacity < 1024) capacity = 1024;
+    if (capacity > 8192) capacity = 8192;
+    pid_t *pids = calloc(1, (size_t)capacity * sizeof(pid_t));
+    if (!pids) return out;
+    int filled = proc_listallpids(pids, capacity * (int)sizeof(pid_t));
+    int limit = filled > capacity ? capacity : filled;
+    for (int i = 0; i < limit; ++i) {
+        if (pids[i] > 1) [out addObject:@(pids[i])];
     }
     free(pids);
     return out;
+}
+
+// Sandbox-proof pid discovery with no kernel reads: probe the pid space with
+// kill(pid, 0). ESRCH means the slot is free; 0 or EPERM means a process
+// exists. The scan is a few thousand cheap syscalls.
+- (NSArray<NSNumber *> *)killScannedPIDs {
+    NSMutableArray<NSNumber *> *out = [NSMutableArray array];
+    for (pid_t pid = 2; pid <= 4096; ++pid) {
+        errno = 0;
+        if (kill(pid, 0) == 0 || errno == EPERM) [out addObject:@(pid)];
+    }
+    return out;
+}
+
+- (NSArray<NSNumber *> *)allPIDs {
+    NSArray<NSNumber *> *pids = [self libprocAllPIDs];
+    if (!pids.count) pids = [self killScannedPIDs];
+    return pids;
 }
 
 // Slow-path enumeration if proc_listallpids is unavailable: bounded allproc
@@ -307,22 +367,37 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     return out;
 }
 
+- (TCProcessInfo *)infoForPID:(pid_t)pid springBoardPID:(pid_t)sbPID {
+    TCProcBSDInfo bsd = {0};
+    BOOL haveBSD = [self bsdInfoForPID:pid info:&bsd];
+    TCProcessInfo *info = [TCProcessInfo new];
+    info.pid = pid;
+    info.uid = haveBSD ? bsd.uid : (uid_t)-1;
+    info.name = haveBSD ? TCProcBSDName(&bsd) : @"";
+    // proc_pidinfo may be refused for other processes; the SpringBoard pid
+    // from SpringBoardServices is still usable as a target because
+    // processForPID: re-verifies its kernel name before any injection.
+    if (!info.name.length && pid == sbPID) info.name = @"SpringBoard";
+    return info;
+}
+
 - (NSArray<TCProcessInfo *> *)mobileProcesses {
     NSMutableArray<TCProcessInfo *> *out = [NSMutableArray array];
     NSArray<NSNumber *> *pids = [self allPIDs];
-    if (!pids.count) return [self walkMobileProcesses];
+    pid_t sbPID = TCSpringBoardPIDFromServices();
+    BOOL listedSpringBoard = NO;
     for (NSNumber *number in pids) {
         @autoreleasepool {
             pid_t pid = (pid_t)number.intValue;
             if (pid <= 1) continue;
-            TCProcBSDInfo bsd = {0};
-            if (![self bsdInfoForPID:pid info:&bsd]) continue;
-            TCProcessInfo *info = [TCProcessInfo new];
-            info.pid = pid;
-            info.uid = bsd.uid;
-            info.name = TCProcBSDName(&bsd);
+            TCProcessInfo *info = [self infoForPID:pid springBoardPID:sbPID];
             if ([self isAllowedTarget:info]) [out addObject:info];
+            if (pid == sbPID) listedSpringBoard = YES;
         }
+    }
+    if (sbPID > 1 && !listedSpringBoard) {
+        TCProcessInfo *info = [self infoForPID:sbPID springBoardPID:sbPID];
+        if ([self isAllowedTarget:info]) [out addObject:info];
     }
     return out;
 }
@@ -338,9 +413,30 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     // PID hash resolution for the two processes TweakCore cares about: this
     // is the same lookup processForPID uses, with every step printed.
     NSArray<NSString *> *targets = @[@"SpringBoard", @"Preferences"];
+    // Discovery health without any kernel read: does proc_pidinfo describe
+    // our own pid and SpringBoard, and how many pids does each enumerator
+    // (proc_listallpids, kill(pid,0) scan) return?
+    NSArray<NSNumber *> *libprocPIDs = [self libprocAllPIDs];
+    NSArray<NSNumber *> *killPIDs = [self killScannedPIDs];
+    pid_t sbPID = TCSpringBoardPIDFromServices();
+    TCProcBSDInfo selfBSD = {0};
+    BOOL selfOK = [self bsdInfoForPID:getpid() info:&selfBSD];
+    [lines addObject:[NSString stringWithFormat:
+        @"walk pidinfo self pid=%d ok=%d name=%@ uid=%d",
+        (int)getpid(), selfOK ? 1 : 0,
+        selfOK ? TCProcBSDName(&selfBSD) : @"?",
+        (int)(selfOK ? selfBSD.uid : (uid_t)-1)]];
+    TCProcBSDInfo sbBSD = {0};
+    BOOL sbOK = sbPID > 1 && [self bsdInfoForPID:sbPID info:&sbBSD];
+    [lines addObject:[NSString stringWithFormat:
+        @"walk springboard pid=%d ok=%d name=%@ uid=%d",
+        (int)sbPID, sbOK ? 1 : 0,
+        sbOK ? TCProcBSDName(&sbBSD) : @"?",
+        (int)(sbOK ? sbBSD.uid : (uid_t)-1)]];
     NSArray<TCProcessInfo *> *mobile = [self mobileProcesses];
     [lines addObject:[NSString stringWithFormat:
-        @"walk libproc pids=%lu mobile=%lu", (unsigned long)[self allPIDs].count,
+        @"walk libproc pids=%lu killscan pids=%lu mobile=%lu",
+        (unsigned long)libprocPIDs.count, (unsigned long)killPIDs.count,
         (unsigned long)mobile.count]];
     for (NSString *target in targets) {
         pid_t pid = 0;
@@ -363,7 +459,7 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
     }
     // Bounded raw list probe: enough to show whether allproc itself reads and
     // chains, without spending hundreds of ANE retargets on a full walk.
-    enum { kDiagWalkLimit = 8 };
+    enum { kDiagWalkLimit = 2 };
     uint64_t rawHead = 0;
     BOOL readOK = [kernel read64:head value:&rawHead];
     uint64_t proc = readOK ? TCProcCanonicalPointer(rawHead) : 0;
@@ -431,6 +527,15 @@ static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
 
 - (nullable TCProcessInfo *)processNamed:(NSString *)name {
     if (!name.length) return nil;
+    // SpringBoard is the one target needed on every sweep: resolve its pid
+    // directly so a refused libproc enumeration cannot hide it.
+    if ([name isEqualToString:@"SpringBoard"]) {
+        pid_t sbPID = TCSpringBoardPIDFromServices();
+        if (sbPID > 1) {
+            TCProcessInfo *info = [self processForPID:sbPID];
+            if ([info.name isEqualToString:@"SpringBoard"]) return info;
+        }
+    }
     for (TCProcessInfo *info in [self mobileProcesses]) {
         if ([info.name isEqualToString:name])
             return [self processForPID:info.pid];

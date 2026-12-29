@@ -29,6 +29,12 @@ final class AppModel: ObservableObject {
     @Published var isLoadingRepos = false
     @Published var installingPackageID: String?
     @Published var installErrors: [String: String] = [:]
+    /// 0...1 progress of the install currently running (installingPackageID).
+    @Published var installProgress: Double = 0
+    @Published var installStage: String = ""
+    @Published var isRespringing = false
+    @Published var respringMessage: String?
+    @Published var respringFailed = false
 
     static let defaultRepos: [RepoSource] = [
         RepoSource(name: "Havoc", url: "https://havoc.app/",
@@ -246,16 +252,29 @@ final class AppModel: ObservableObject {
         installingPackageID = pkg.packageID
         installErrors[pkg.packageID] = nil
         lastError = nil
+        installProgress = 0
+        installStage = "Preparing…"
         DispatchQueue.global(qos: .userInitiated).async {
-            let failure = AppModel.performInstall(pkg)
+            let failure = AppModel.performInstall(pkg) { progress, stage in
+                DispatchQueue.main.async {
+                    guard self.installingPackageID == pkg.packageID else { return }
+                    self.installProgress = min(max(progress, 0), 1)
+                    self.installStage = stage
+                }
+            }
             DispatchQueue.main.async {
-                self.installingPackageID = nil
                 if let failure = failure {
+                    self.installingPackageID = nil
+                    self.installProgress = 0
+                    self.installStage = ""
                     self.installErrors[pkg.packageID] = failure
                     self.appendLog("Install failed for \(pkg.name): \(failure)")
                 } else {
+                    self.installProgress = 1
+                    self.installStage = "Installed"
                     self.refreshInstalled()
                     self.appendLog("Installed \(pkg.name) \(pkg.version)")
+                    self.installingPackageID = nil
                     self.selectedPackage = nil
                 }
             }
@@ -274,8 +293,11 @@ final class AppModel: ObservableObject {
     var installingPackage: String? { installingPackageID }
 
     /// Downloads (when needed), validates and installs one package.
-    /// Returns nil on success, or a readable reason on failure.
-    nonisolated static func performInstall(_ pkg: TCDebPackage) -> String? {
+    /// Returns nil on success, or a readable reason on failure. `progress`
+    /// receives a 0...1 fraction and a short stage description.
+    nonisolated static func performInstall(_ pkg: TCDebPackage,
+                                           progress: ((Double, String) -> Void)? = nil) -> String? {
+        let report = progress ?? { _, _ in }
         var localPath = pkg.localPath
         if localPath == nil {
             guard let base = URL(string: pkg.repoURL),
@@ -288,23 +310,48 @@ final class AppModel: ObservableObject {
             let dest = debs.appendingPathComponent(
                 (pkg.packageID + "_" + pkg.version + ".deb")
                     .replacingOccurrences(of: "/", with: "_"))
-            let semaphore = DispatchSemaphore(value: 0)
-            var downloadedPath: String?
-            var downloadFailure: String?
-            URLSession.shared.downloadTask(with: remote) { url, response, error in
-                let outcome = AppModel.validateDownload(url: url, response: response,
-                                                        error: error, dest: dest)
-                downloadedPath = outcome.path
-                downloadFailure = outcome.failure
-                semaphore.signal()
-            }.resume()
-            _ = semaphore.wait(timeout: .now() + 180)
-            if let failure = downloadFailure { return failure }
-            guard let path = downloadedPath else { return "Download failed (timed out)" }
+            let source = pkg.repoName.isEmpty ? "repository" : pkg.repoName
+            report(0.02, "Connecting to \(source)…")
+            let outcome = AppModel.downloadDeb(from: remote, to: dest) { fraction in
+                report(0.03 + 0.54 * fraction, "Downloading… \(Int((fraction * 100).rounded()))%")
+            }
+            if let failure = outcome.failure { return failure }
+            guard let path = outcome.path else { return "Download failed (timed out)" }
             localPath = path
         }
         guard let path = localPath else { return "Download failed" }
-        return installLocalDeb(path)
+        report(0.60, "Checking package signature…")
+        report(0.64, "Unpacking & injecting tweaks…")
+        if let failure = installLocalDeb(path) { return failure }
+        report(0.98, "Finishing up…")
+        report(1.0, "Installed")
+        return nil
+    }
+
+    /// Downloads `remote` to `dest` while reporting progress. Uses a delegate
+    /// based URLSession task because the completion-handler task gives no
+    /// progress callbacks. Returns the saved path or a readable failure.
+    nonisolated static func downloadDeb(from remote: URL, to dest: URL,
+                                        onProgress: @escaping (Double) -> Void) -> (path: String?, failure: String?) {
+        let semaphore = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var result: (path: String?, failure: String?) = (nil, "Download failed (timed out)")
+        var request = URLRequest(url: remote)
+        request.timeoutInterval = 60
+        let downloader = TCDownloadProgress(dest: dest, onProgress: onProgress) { path, failure in
+            lock.lock()
+            result = (path, failure)
+            lock.unlock()
+            semaphore.signal()
+        }
+        downloader.start(request)
+        if semaphore.wait(timeout: .now() + 180) == .timedOut {
+            downloader.cancel()
+            return (nil, "Download failed (timed out)")
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return result
     }
 
     /// Checks the HTTP response and the first bytes of the download before
@@ -355,10 +402,24 @@ final class AppModel: ObservableObject {
         return (dest.path, nil)
     }
 
+    /// Ensures a watcher is reachable and has kernel access. A fresh watcher
+    /// (for example one respawned after a restart that needed the remote-call
+    /// fallback) must run the exploit again before it can inject tweaks.
+    nonisolated static func ensureKernelWatcher(_ watcher: TCWatcher) -> Bool {
+        guard watcher.tcEnsureRunning() else { return false }
+        if let status = watcher.tcSend("STATUS"), status.contains("ready=1") {
+            return true
+        }
+        guard let response = watcher.tcSend("EXPLOIT"), response.hasPrefix("OK") else {
+            return false
+        }
+        return true
+    }
+
     nonisolated static func installLocalDeb(_ path: String) -> String? {
         let watcher = TCWatcher.shared()
         var response: String?
-        if watcher.tcEnsureRunning() {
+        if AppModel.ensureKernelWatcher(watcher) {
             response = watcher.tcSend("INSTALL \(path)")
         }
         if let response = response, response.hasPrefix("OK") { return nil }
@@ -488,19 +549,135 @@ final class AppModel: ObservableObject {
     }
 
     func respring() {
+        guard !isRespringing else { return }
+        isRespringing = true
+        respringFailed = false
+        respringMessage = "Restarting SpringBoard…"
+        lastError = nil
+        appendLog("Respring requested")
         DispatchQueue.global(qos: .userInitiated).async {
-            var error: NSError?
             let watcher = TCWatcher.shared()
-            var response: String? = nil
-            if watcher.tcEnsureRunning() {
-                response = watcher.tcSend("RESPRING")
+            var ok = false
+            var detail = ""
+            var watcherAnswered = false
+            if AppModel.ensureKernelWatcher(watcher) {
+                if let response = watcher.tcSend("RESPRING") {
+                    watcherAnswered = true
+                    if response.hasPrefix("OK") {
+                        ok = true
+                        detail = "SpringBoard restart requested"
+                    } else {
+                        detail = response.replacingOccurrences(of: "ERR ", with: "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                } else {
+                    detail = "TweakCore watcher stopped before answering"
+                }
+            } else {
+                detail = "Kernel access is not ready — run the exploit again from the main screen"
             }
-            if response?.hasPrefix("OK") != true {
-                _ = TCInjector.shared().tcRespring()
+            if !ok && !watcherAnswered {
+                // In-process last resort, used only when the watcher gave no
+                // verdict at all (never after an explicit ERR, which could
+                // otherwise restart a SpringBoard that already came back).
+                var injectorError: NSError?
+                if TCInjector.shared().respringSpringBoard(&injectorError) {
+                    ok = true
+                    detail = "SpringBoard restart requested"
+                } else if detail.isEmpty {
+                    detail = injectorError?.localizedDescription ?? "respring failed"
+                }
             }
             DispatchQueue.main.async {
-                self.appendLog("SpringBoard restart requested (KRW watcher stays alive)")
+                self.isRespringing = false
+                if ok {
+                    self.respringFailed = false
+                    self.respringMessage = detail
+                    self.appendLog(detail)
+                } else {
+                    let message = detail.isEmpty ? "Respring failed" : detail
+                    self.respringFailed = true
+                    self.respringMessage = "Respring failed: \(message)"
+                    self.lastError = "Respring failed: \(message)"
+                    self.appendLog("Respring failed: \(message)")
+                }
             }
+        }
+    }
+}
+
+/// URLSession download delegate used by `AppModel.downloadDeb`. Reports the
+/// download fraction and moves the finished temporary file to `dest` (the
+/// system deletes the temporary file as soon as the callback returns).
+final class TCDownloadProgress: NSObject, URLSessionDownloadDelegate {
+    private let dest: URL
+    private let onProgress: (Double) -> Void
+    private let completion: (String?, String?) -> Void
+    private let lock = NSLock()
+    private var finished = false
+    private var session: URLSession?
+
+    init(dest: URL, onProgress: @escaping (Double) -> Void,
+         completion: @escaping (String?, String?) -> Void) {
+        self.dest = dest
+        self.onProgress = onProgress
+        self.completion = completion
+    }
+
+    func start(_ request: URLRequest) {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        let newSession = URLSession(configuration: .default, delegate: self, delegateQueue: queue)
+        session = newSession
+        newSession.downloadTask(with: request).resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        let current = session
+        session = nil
+        lock.unlock()
+        current?.invalidateAndCancel()
+    }
+
+    private func finish(path: String?, failure: String?) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let current = session
+        session = nil
+        lock.unlock()
+        current?.finishTasksAndInvalidate()
+        completion(path, failure)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        onProgress(min(1.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        let outcome = AppModel.validateDownload(url: location, response: downloadTask.response,
+                                                error: downloadTask.error, dest: dest)
+        if let failure = outcome.failure {
+            finish(path: nil, failure: failure)
+        } else {
+            finish(path: outcome.path, failure: nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error = error {
+            finish(path: nil, failure: "Download failed: \(error.localizedDescription)")
+        } else {
+            finish(path: nil, failure: "Download failed: no file received")
         }
     }
 }

@@ -33,7 +33,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Bundle identifier from the Info.plist next to the executable (falls back to
 /// a built-in table when the plist cannot be read from this sandbox).
 - (nullable NSString *)bundleIDForExecutablePath:(NSString *)execPath;
-- (BOOL)ensureSpringBoardHook:(NSError **)error;
+- (BOOL)ensureSpringBoardHook:(NSError **)error
+                       logBlock:(void (^ _Nullable)(NSString *line))logBlock;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;
 @end

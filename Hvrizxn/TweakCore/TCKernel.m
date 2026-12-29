@@ -8,6 +8,10 @@
 
 @implementation TCKernel {
     BOOL _bulkOpen;
+    NSTimeInterval _bulkSessionStartUptime;
+    NSTimeInterval _lastRefreshUptime;
+    NSUInteger _bulkSessionRefreshCount;
+    NSString *_lastReadError;
 }
 
 + (instancetype)shared {
@@ -108,10 +112,16 @@
              encoding:NSUTF8StringEncoding error:nil];
     if (info.bulkReadWindowSize != 0) {
         int begin = krw_kread_bulk_session_begin();
-        if (begin == KRWStatusOK) _bulkOpen = YES;
-        else [self emit:[NSString stringWithFormat:
-            @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
+        if (begin == KRWStatusOK) {
+            _bulkOpen = YES;
+            _bulkSessionStartUptime = NSProcessInfo.processInfo.systemUptime;
+        } else {
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
+        }
     }
+    _bulkSessionRefreshCount = 0;
+    _lastReadError = @"";
     _ready = YES;
     [self emit:[NSString stringWithFormat:
         @"[TweakCore] Terminus ready profile=%@ slide=0x%llx base=0x%llx",
@@ -127,11 +137,110 @@
     krw_deinit();
     [NSFileManager.defaultManager removeItemAtPath:self.markerPath error:nil];
     _ready = NO;
+    _bulkSessionStartUptime = 0;
+    _lastReadError = @"";
+}
+
+- (NSTimeInterval)bulkSessionAgeSeconds {
+    if (!_bulkOpen || _bulkSessionStartUptime <= 0) return 0;
+    NSTimeInterval age = NSProcessInfo.processInfo.systemUptime -
+        _bulkSessionStartUptime;
+    return age > 0 ? age : 0;
+}
+
+- (NSUInteger)bulkSessionRefreshCount { return _bulkSessionRefreshCount; }
+- (NSString *)lastReadError { return _lastReadError ?: @""; }
+
+// The acknowledged bulk read session has a hard lifetime bound (30 minutes)
+// and a per-session window budget. The watcher keeps one session open for as
+// long as it runs, so a read issued long after EXPLOIT fails even though the
+// same read worked during init. Closing and reopening the session starts a
+// fresh clock and window budget without touching KRW initialization.
+- (BOOL)refreshBulkSessionWithReason:(NSString *)reason {
+    if (!_bulkOpen) return NO;
+    NSTimeInterval age = self.bulkSessionAgeSeconds;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    // A renewal just happened and reads still fail: the address itself is
+    // the problem, so do not pay for another teardown/setup on every read.
+    if (_bulkSessionRefreshCount > 0 && now - _lastRefreshUptime < 10.0)
+        return NO;
+    _lastRefreshUptime = now;
+    int endStatus = krw_kread_bulk_session_end();
+    NSString *endError = endStatus == KRWStatusOK ? @"" :
+        (krw_last_error() ?: @"unknown");
+    int beginStatus = krw_kread_bulk_session_begin();
+    if (beginStatus != KRWStatusOK) {
+        NSString *beginError = krw_last_error() ?: @"unknown";
+        _lastReadError = beginError;
+        [self emit:[NSString stringWithFormat:
+            @"[TweakCore] bulk session refresh FAILED reason=%@ age=%.0fs end=%d%@ begin=%d %@",
+            reason, age, endStatus,
+            endError.length ? [@" " stringByAppendingString:endError] : @"",
+            beginStatus, beginError]];
+        return NO;
+    }
+    _bulkSessionStartUptime = now;
+    _bulkSessionRefreshCount += 1;
+    [self emit:[NSString stringWithFormat:
+        @"[TweakCore] bulk session refreshed reason=%@ age=%.0fs refreshes=%lu end=%d",
+        reason, age, (unsigned long)_bulkSessionRefreshCount, endStatus]];
+    return YES;
 }
 
 - (BOOL)readAddress:(uint64_t)address buffer:(void *)buffer size:(size_t)size {
     if (!self.ready || !buffer || size == 0) return NO;
-    return krw_kreadbuf(address, buffer, size) == KRWStatusOK;
+    int status = krw_kreadbuf(address, buffer, size);
+    if (status == KRWStatusOK) {
+        _lastReadError = @"";
+        return YES;
+    }
+    NSString *error = [krw_last_error() copy] ?: @"unknown";
+    _lastReadError = error.length ? error : @"unknown";
+    NSTimeInterval age = self.bulkSessionAgeSeconds;
+    if (_bulkOpen && [self refreshBulkSessionWithReason:@"kread-failed"]) {
+        status = krw_kreadbuf(address, buffer, size);
+        if (status == KRWStatusOK) {
+            _lastReadError = @"";
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] kread recovered after bulk session refresh address=0x%llx age=%.0fs",
+                address, age]];
+            return YES;
+        }
+        error = [krw_last_error() copy] ?: @"unknown";
+        _lastReadError = error.length ? error : @"unknown";
+    }
+    [self emit:[NSString stringWithFormat:
+        @"[TweakCore] kread failed address=0x%llx size=0x%zx bulkOpen=%d age=%.0fs error=%@",
+        address, size, _bulkOpen ? 1 : 0, age, _lastReadError]];
+    return NO;
+}
+
+- (NSArray<NSString *> *)diagnoseKernelReadsIncludingAllproc:(uint64_t)allproc {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:[NSString stringWithFormat:
+        @"kread bulkOpen=%d sessionAge=%.0fs refreshes=%lu lastError=%@",
+        _bulkOpen ? 1 : 0, self.bulkSessionAgeSeconds,
+        (unsigned long)_bulkSessionRefreshCount,
+        _lastReadError.length ? _lastReadError : @"none"]];
+    if (!self.ready) return lines;
+    uint64_t probes[5] = {
+        _kernelBase,
+        _kernelBase + 0x4000,
+        _kernelBase + 0x3f4c000,
+        allproc,
+        allproc ? allproc + 0x60 : 0,
+    };
+    for (int i = 0; i < 5; ++i) {
+        uint64_t address = probes[i];
+        if (!address) continue;
+        uint64_t value = 0;
+        BOOL ok = [self read64:address value:&value];
+        [lines addObject:[NSString stringWithFormat:
+            @"kread[%d] addr=0x%llx ok=%d value=0x%016llx err=%@",
+            i, address, ok ? 1 : 0, ok ? value : 0,
+            ok ? @"-" : (_lastReadError.length ? _lastReadError : @"unknown")]];
+    }
+    return lines;
 }
 
 - (BOOL)read64:(uint64_t)address value:(uint64_t *)value {

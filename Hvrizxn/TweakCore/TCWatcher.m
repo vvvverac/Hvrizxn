@@ -224,6 +224,12 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
         [lines addObject:@"KRW is not ready in this watcher; run Exploit first."];
         return [lines componentsJoinedByString:@"\n"];
     }
+    // Kernel read health: session age, last error, and probe reads across the
+    // kernel image and around allproc. A failure here that recovers on the
+    // next probe means the bulk read session was renewed.
+    for (NSString *line in [kernel diagnoseKernelReadsIncludingAllproc:
+            TCProcess.shared.allprocAddress])
+        [lines addObject:[@"  " stringByAppendingString:line]];
     TCInjector *injector = TCInjector.shared;
     NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
     [lines addObject:[NSString stringWithFormat:@"mobileProcesses=%lu",

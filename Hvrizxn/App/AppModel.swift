@@ -580,12 +580,15 @@ final class AppModel: ObservableObject {
                 // In-process last resort, used only when the watcher gave no
                 // verdict at all (never after an explicit ERR, which could
                 // otherwise restart a SpringBoard that already came back).
-                var injectorError: NSError?
-                if TCInjector.shared().respringSpringBoard(&injectorError) {
-                    ok = true
-                    detail = "SpringBoard restart requested"
-                } else if detail.isEmpty {
-                    detail = injectorError?.localizedDescription ?? "respring failed"
+                do {
+                    if try TCInjector.shared().respringSpringBoard() {
+                        ok = true
+                        detail = "SpringBoard restart requested"
+                    }
+                } catch {
+                    if detail.isEmpty {
+                        detail = (error as NSError).localizedDescription
+                    }
                 }
             }
             DispatchQueue.main.async {

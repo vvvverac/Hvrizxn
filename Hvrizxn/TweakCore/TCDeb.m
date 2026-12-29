@@ -1,5 +1,6 @@
 #import "TCDeb.h"
 #import "TCVirtualFS.h"
+#import "TCDecompress.h"
 #import <spawn.h>
 #import <sys/stat.h>
 #import <sys/wait.h>
@@ -192,8 +193,17 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
     return members;
 }
 
-- (nullable NSData *)decompressArchiveMember:(NSData *)member error:(NSError **)error {
+- (nullable NSData *)decompressArchiveMember:(NSData *)member
+                                            name:(NSString *)memberName
+                                           error:(NSError **)error {
     const uint8_t *b = member.bytes;
+    NSString *lower = memberName.lowercaseString;
+    BOOL looksXZ = member.length >= 6 && b[0] == 0xfd && b[1] == 0x37 &&
+        b[2] == 0x7a && b[3] == 0x58 && b[4] == 0x5a && b[5] == 0x00;
+    if (looksXZ || [lower hasSuffix:@".xz"])
+        return TCDecompressXZ(member, error);
+    if ([lower hasSuffix:@".lzma"])
+        return TCDecompressLZMA(member, error);
     if (member.length >= 2 && b[0] == 0x1f && b[1] == 0x8b)
         return TCGunzipData(member, error);
     // Uncompressed tar has "ustar" at 257.
@@ -203,6 +213,7 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
 }
 
 - (BOOL)extractArchiveData:(NSData *)archiveData
+                     name:(NSString *)archiveName
                       into:(NSString *)destination
                     native:(BOOL)native
                   logBlock:(void (^ _Nullable)(NSString *line))logBlock
@@ -211,7 +222,7 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         [NSString stringWithFormat:@".tc-archive-%@", NSUUID.UUID.UUIDString]];
     [NSFileManager.defaultManager createDirectoryAtPath:scratch
                                 withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *plain = [self decompressArchiveMember:archiveData error:nil];
+    NSData *plain = [self decompressArchiveMember:archiveData name:archiveName error:nil];
     NSString *archivePath = [scratch stringByAppendingPathComponent:@"archive.tar"];
     NSData *toWrite = plain ?: archiveData;
     if (![toWrite writeToFile:archivePath atomically:YES]) {
@@ -353,7 +364,7 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         return nil;
     }
     NSData *archive = members[key];
-    NSData *plain = [self decompressArchiveMember:archive error:nil];
+    NSData *plain = [self decompressArchiveMember:archive name:key error:nil];
     if (!plain) {
         // Use tar to read control when compressed with xz/lzma.
         NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -490,6 +501,7 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
     if (logBlock) logBlock([NSString stringWithFormat:@"Installing %@ %@ (%@)",
         pkg.name, pkg.version, pkg.nativeTweakCore ? @"native TweakCore" : @"rootless translated"]);
     if (![self extractArchiveData:members[dataKey]
+                             name:dataKey
                               into:TCVirtualFS.shared.rootfsPath
                             native:pkg.nativeTweakCore
                           logBlock:logBlock error:error]) return NO;

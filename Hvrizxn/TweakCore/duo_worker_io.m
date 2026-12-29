@@ -1254,11 +1254,12 @@ void RCDuoWorkerIOServer(void) {
     uint32_t expectedSequence = 1;
     BOOL usedCarrier = NO;
     BOOL terminalScript = NO;
-    BOOL bulkSessionActive = NO;
     // TweakCore's watcher keeps one process-wide bulk read session open and
     // shares it with this worker thread. A read-session request then reuses
     // that session instead of failing with "already open", and the matching
-    // end leaves it open for the watcher.
+    // end leaves it open for the watcher. Only ownership is cached; whether a
+    // session is active is always asked from KRW, because the TRO script (and
+    // the watcher thread) open and close the shared session on their own.
     BOOL bulkSessionOwned = NO;
     for (;;) {
         RCDuoWorkerRequest request = {0};
@@ -1290,6 +1291,9 @@ void RCDuoWorkerIOServer(void) {
                 published);
             if (!published) break;
             terminalScript = NO;
+            // The TRO script ends the shared session for real before its
+            // exact-write phases (and may begin it again).
+            if (!krw_kread_bulk_session_is_active()) bulkSessionOwned = NO;
             continue;
         }
         if (request.operation == RCDuoWorkerOpWrite) {
@@ -1327,11 +1331,25 @@ void RCDuoWorkerIOServer(void) {
             case RCDuoWorkerOpWrite64:
                 if (request.length == 0 && (request.address & 7) == 0) {
                     usedCarrier = YES;
-                    reply.status = bulkSessionActive ?
-                        krw_kwrite64_observed(request.address,
-                                              request.value) :
-                        krw_kwrite64_exact(request.address,
-                                            request.value);
+                    // Follow the live session state. The TRO script opens and
+                    // closes the shared bulk session itself in this same
+                    // thread, so the cached flag goes stale: the observed
+                    // store then answers NotReady ("requires an open bulk
+                    // session") while the exact store still works. Fall back
+                    // to the exact store exactly like the non-worker RCWrite64
+                    // path does.
+                    if (krw_kread_bulk_session_is_active()) {
+                        reply.status = krw_kwrite64_observed(
+                            request.address, request.value);
+                        if (reply.status == KRWStatusNotReady)
+                            reply.status = krw_kwrite64_exact(
+                                request.address, request.value);
+                    } else {
+                        reply.status = krw_kwrite64_exact(
+                            request.address, request.value);
+                    }
+                    if (!krw_kread_bulk_session_is_active())
+                        bulkSessionOwned = NO;
                 }
                 break;
             case RCDuoWorkerOpMax64:
@@ -1350,14 +1368,11 @@ void RCDuoWorkerIOServer(void) {
                     if (krw_kread_bulk_session_is_active()) {
                         // Borrow the watcher's persistent session.
                         reply.status = KRWStatusOK;
-                        bulkSessionActive = YES;
                         bulkSessionOwned = NO;
                     } else {
                         reply.status = krw_kread_bulk_session_begin();
-                        if (reply.status == KRWStatusOK) {
-                            bulkSessionActive = YES;
+                        if (reply.status == KRWStatusOK)
                             bulkSessionOwned = YES;
-                        }
                     }
                 }
                 break;
@@ -1365,14 +1380,10 @@ void RCDuoWorkerIOServer(void) {
                 if (!request.address && !request.value && !request.length) {
                     if (bulkSessionOwned) {
                         reply.status = krw_kread_bulk_session_end();
-                        if (reply.status == KRWStatusOK) {
-                            bulkSessionActive = NO;
-                            bulkSessionOwned = NO;
-                        }
+                        if (reply.status == KRWStatusOK) bulkSessionOwned = NO;
                     } else {
+                        // Borrowed from the watcher: never end it here.
                         reply.status = KRWStatusOK;
-                        bulkSessionActive =
-                            krw_kread_bulk_session_is_active();
                     }
                 }
                 break;

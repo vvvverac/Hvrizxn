@@ -68,14 +68,26 @@ struct DebDetailView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 16))
 
                     if model.installingPackageID == package.packageID {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text("Installing through TweakCore…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                Text(model.installStage.isEmpty ? "Installing through TweakCore…" : model.installStage)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(Int((model.installProgress * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            ProgressView(value: min(max(model.installProgress, 0), 1))
+                                .progressViewStyle(.linear)
+                                .tint(Color(red: 0.48, green: 0.30, blue: 1.0))
+                                .animation(.easeInOut(duration: 0.2), value: model.installProgress)
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
+                        .padding(14)
+                        .background(Color.white.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
                     } else if let installedPkg = model.installed.first(where: { $0.packageID == package.packageID }) {
                         VStack(spacing: 10) {
                             Label("Installed \(installedPkg.version)", systemImage: "checkmark.circle.fill")
@@ -84,12 +96,29 @@ struct DebDetailView: View {
                             Button {
                                 model.respring()
                             } label: {
-                                Label("Respring SpringBoard", systemImage: "arrow.clockwise")
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 12)
+                                HStack(spacing: 8) {
+                                    if model.isRespringing {
+                                        ProgressView()
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                    Text(model.isRespringing ? "Respiring…" : "Respring SpringBoard")
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
                             }
                             .buttonStyle(.borderedProminent)
+                            .disabled(model.isRespringing)
+                            if let message = model.respringMessage {
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(model.respringFailed ? .red : .secondary)
+                                    .multilineTextAlignment(.center)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
+                        .onAppear { model.respringMessage = nil }
                     } else {
                         Button {
                             model.install(package)

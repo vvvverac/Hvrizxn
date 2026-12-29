@@ -7,9 +7,14 @@
 #import <unistd.h>
 
 @implementation TCKernel {
+    // YES once a persistent bulk read session has been opened and is still
+    // wanted. The session itself is process-wide and shared with the Duo
+    // worker thread, so liveness is always queried from KRW rather than
+    // inferred from this flag.
     BOOL _bulkOpen;
     NSTimeInterval _bulkSessionStartUptime;
-    NSTimeInterval _lastRefreshUptime;
+    NSTimeInterval _nextOpenAttemptUptime;
+    NSUInteger _bulkFailureCount;
     NSUInteger _bulkSessionRefreshCount;
     NSString *_lastReadError;
 }
@@ -110,18 +115,25 @@
     NSString *boot = [self bootID];
     [boot writeToFile:self.markerPath atomically:YES
              encoding:NSUTF8StringEncoding error:nil];
+    _bulkSessionRefreshCount = 0;
+    _bulkFailureCount = 0;
+    _nextOpenAttemptUptime = 0;
+    _bulkSessionStartUptime = 0;
+    _lastReadError = @"";
     if (info.bulkReadWindowSize != 0) {
-        int begin = krw_kread_bulk_session_begin();
-        if (begin == KRWStatusOK) {
-            _bulkOpen = YES;
-            _bulkSessionStartUptime = NSProcessInfo.processInfo.systemUptime;
-        } else {
+        _bulkOpen = YES;
+        NSString *openError = nil;
+        if (![self tryOpenBulkSessionWithAttempts:3 error:&openError]) {
+            _lastReadError = openError.length ? openError : @"unknown";
+            NSTimeInterval delay = [self nextOpenDelayAfterFailure];
+            _bulkFailureCount += 1;
+            _nextOpenAttemptUptime =
+                NSProcessInfo.processInfo.systemUptime + delay;
             [self emit:[NSString stringWithFormat:
-                @"[TweakCore] bulk session begin failed: %@", krw_last_error()]];
+                @"[TweakCore] bulk session begin failed: %@ (next retry in %.0fs)",
+                _lastReadError, delay]];
         }
     }
-    _bulkSessionRefreshCount = 0;
-    _lastReadError = @"";
     _ready = YES;
     [self emit:[NSString stringWithFormat:
         @"[TweakCore] Terminus ready profile=%@ slide=0x%llx base=0x%llx",
@@ -130,19 +142,20 @@
 }
 
 - (void)stop {
-    if (_bulkOpen) {
-        krw_kread_bulk_session_end();
-        _bulkOpen = NO;
-    }
+    if (krw_kread_bulk_session_is_active()) krw_kread_bulk_session_end();
+    _bulkOpen = NO;
     krw_deinit();
     [NSFileManager.defaultManager removeItemAtPath:self.markerPath error:nil];
     _ready = NO;
     _bulkSessionStartUptime = 0;
+    _nextOpenAttemptUptime = 0;
+    _bulkFailureCount = 0;
     _lastReadError = @"";
 }
 
 - (NSTimeInterval)bulkSessionAgeSeconds {
-    if (!_bulkOpen || _bulkSessionStartUptime <= 0) return 0;
+    if (_bulkSessionStartUptime <= 0 ||
+        !krw_kread_bulk_session_is_active()) return 0;
     NSTimeInterval age = NSProcessInfo.processInfo.systemUptime -
         _bulkSessionStartUptime;
     return age > 0 ? age : 0;
@@ -151,76 +164,179 @@
 - (NSUInteger)bulkSessionRefreshCount { return _bulkSessionRefreshCount; }
 - (NSString *)lastReadError { return _lastReadError ?: @""; }
 
+// Back off after repeated open failures: "no ANE resources" is transient, but
+// each failed begin already spent several seconds retrying inside Terminus.
+- (NSTimeInterval)nextOpenDelayAfterFailure {
+    NSUInteger shift = _bulkFailureCount > 3 ? 3 : _bulkFailureCount;
+    NSTimeInterval delay = 8.0 * (double)(1u << shift);
+    return delay > 60.0 ? 60.0 : delay;
+}
+
+// Opens the shared bulk read session unless another caller (the Duo worker
+// thread) already opened it. Retries a transient ANE resource refusal with a
+// pause so delayed unloads can finish.
+- (BOOL)tryOpenBulkSessionWithAttempts:(NSUInteger)attempts
+                                 error:(NSString **)errorOut {
+    if (errorOut) *errorOut = @"";
+    if (!self.ready) {
+        if (errorOut) *errorOut = @"KRW is not ready";
+        return NO;
+    }
+    if (krw_kread_bulk_session_is_active()) {
+        _bulkOpen = YES;
+        if (_bulkSessionStartUptime <= 0)
+            _bulkSessionStartUptime = NSProcessInfo.processInfo.systemUptime;
+        _bulkFailureCount = 0;
+        _nextOpenAttemptUptime = 0;
+        return YES;
+    }
+    if (attempts == 0) attempts = 1;
+    NSString *lastError = @"unknown";
+    for (NSUInteger attempt = 1; attempt <= attempts; ++attempt) {
+        int status = krw_kread_bulk_session_begin();
+        if (status == KRWStatusOK ||
+            krw_kread_bulk_session_is_active()) {
+            _bulkOpen = YES;
+            _bulkSessionStartUptime = NSProcessInfo.processInfo.systemUptime;
+            _bulkFailureCount = 0;
+            _nextOpenAttemptUptime = 0;
+            return YES;
+        }
+        lastError = [krw_last_error() copy] ?: @"unknown";
+        if (attempt < attempts) {
+            // Terminus unloads a replaced ANE model after a visibility delay;
+            // give that window time to close before loading again.
+            usleep(1500 * 1000);
+        }
+    }
+    _bulkSessionStartUptime = 0;
+    if (errorOut) *errorOut = lastError.length ? lastError : @"unknown";
+    return NO;
+}
+
 // The acknowledged bulk read session has a hard lifetime bound (30 minutes)
 // and a per-session window budget. The watcher keeps one session open for as
 // long as it runs, so a read issued long after EXPLOIT fails even though the
 // same read worked during init. Closing and reopening the session starts a
 // fresh clock and window budget without touching KRW initialization.
-- (BOOL)refreshBulkSessionWithReason:(NSString *)reason {
-    if (!_bulkOpen) return NO;
-    NSTimeInterval age = self.bulkSessionAgeSeconds;
+//
+// attemptedOut tells the caller whether a renewal was actually tried; when
+// it was tried and failed, the session is closed and the caller should retry
+// its read through the sealed single-read fallback. When no attempt was made
+// (inside the back-off window) the caller should fail fast.
+- (BOOL)refreshBulkSessionWithReason:(NSString *)reason
+                           attempted:(BOOL *)attemptedOut {
+    if (attemptedOut) *attemptedOut = NO;
+    if (!self.ready || !_bulkOpen) return NO;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    // A renewal just happened and reads still fail: the address itself is
-    // the problem, so do not pay for another teardown/setup on every read.
-    if (_bulkSessionRefreshCount > 0 && now - _lastRefreshUptime < 10.0)
-        return NO;
-    _lastRefreshUptime = now;
-    int endStatus = krw_kread_bulk_session_end();
-    NSString *endError = endStatus == KRWStatusOK ? @"" :
-        (krw_last_error() ?: @"unknown");
-    int beginStatus = krw_kread_bulk_session_begin();
-    if (beginStatus != KRWStatusOK) {
-        NSString *beginError = krw_last_error() ?: @"unknown";
-        _lastReadError = beginError;
-        [self emit:[NSString stringWithFormat:
-            @"[TweakCore] bulk session refresh FAILED reason=%@ age=%.0fs end=%d%@ begin=%d %@",
-            reason, age, endStatus,
-            endError.length ? [@" " stringByAppendingString:endError] : @"",
-            beginStatus, beginError]];
-        return NO;
+    if (now < _nextOpenAttemptUptime) return NO;
+    if (attemptedOut) *attemptedOut = YES;
+    NSTimeInterval age = self.bulkSessionAgeSeconds;
+    int endStatus = KRWStatusOK;
+    NSString *endError = @"";
+    if (krw_kread_bulk_session_is_active()) {
+        endStatus = krw_kread_bulk_session_end();
+        if (endStatus != KRWStatusOK)
+            endError = [krw_last_error() copy] ?: @"unknown";
     }
-    _bulkSessionStartUptime = now;
-    _bulkSessionRefreshCount += 1;
+    _bulkSessionStartUptime = 0;
+    NSString *openError = nil;
+    if ([self tryOpenBulkSessionWithAttempts:3 error:&openError]) {
+        _bulkSessionRefreshCount += 1;
+        [self emit:[NSString stringWithFormat:
+            @"[TweakCore] bulk session refreshed reason=%@ age=%.0fs refreshes=%lu end=%d%@",
+            reason, age, (unsigned long)_bulkSessionRefreshCount, endStatus,
+            endError.length ? [@" " stringByAppendingString:endError] : @""]];
+        return YES;
+    }
+    _lastReadError = openError.length ? openError : @"unknown";
+    NSTimeInterval delay = [self nextOpenDelayAfterFailure];
+    _bulkFailureCount += 1;
+    _nextOpenAttemptUptime =
+        NSProcessInfo.processInfo.systemUptime + delay;
     [self emit:[NSString stringWithFormat:
-        @"[TweakCore] bulk session refreshed reason=%@ age=%.0fs refreshes=%lu end=%d",
-        reason, age, (unsigned long)_bulkSessionRefreshCount, endStatus]];
-    return YES;
+        @"[TweakCore] bulk session refresh FAILED reason=%@ age=%.0fs end=%d%@ openFailed: %@ nextRetryIn=%.0fs",
+        reason, age, endStatus,
+        endError.length ? [@" " stringByAppendingString:endError] : @"",
+        _lastReadError, delay]];
+    return NO;
 }
 
 - (BOOL)readAddress:(uint64_t)address buffer:(void *)buffer size:(size_t)size {
     if (!self.ready || !buffer || size == 0) return NO;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    // The session may have been closed by a failed renewal or by the Duo
+    // worker's own read-session end. Reopen it once the back-off allows.
+    if (_bulkOpen && !krw_kread_bulk_session_is_active() &&
+        now >= _nextOpenAttemptUptime) {
+        NSString *openError = nil;
+        if ([self tryOpenBulkSessionWithAttempts:1 error:&openError]) {
+            [self emit:@"[TweakCore] bulk session reopened before read"];
+        } else {
+            _lastReadError = openError.length ? openError : @"unknown";
+            NSTimeInterval delay = [self nextOpenDelayAfterFailure];
+            _bulkFailureCount += 1;
+            _nextOpenAttemptUptime =
+                NSProcessInfo.processInfo.systemUptime + delay;
+            [self emit:[NSString stringWithFormat:
+                @"[TweakCore] bulk session reopen FAILED %@ nextRetryIn=%.0fs",
+                _lastReadError, delay]];
+        }
+    }
     int status = krw_kreadbuf(address, buffer, size);
     if (status == KRWStatusOK) {
         _lastReadError = @"";
+        if (krw_kread_bulk_session_is_active()) {
+            if (!_bulkOpen) {
+                _bulkOpen = YES;
+                _bulkSessionStartUptime =
+                    NSProcessInfo.processInfo.systemUptime;
+            }
+            _bulkFailureCount = 0;
+            _nextOpenAttemptUptime = 0;
+        }
         return YES;
     }
     NSString *error = [krw_last_error() copy] ?: @"unknown";
     _lastReadError = error.length ? error : @"unknown";
     NSTimeInterval age = self.bulkSessionAgeSeconds;
-    if (_bulkOpen && [self refreshBulkSessionWithReason:@"kread-failed"]) {
+    BOOL attempted = NO;
+    BOOL refreshed = [self refreshBulkSessionWithReason:@"kread-failed"
+                                              attempted:&attempted];
+    // Retry once when the session was renewed, and also when a renewal was
+    // tried but failed: krw_kreadbuf then takes the sealed single-read path,
+    // which may still work while an ANE reload is refused.
+    if (refreshed || (attempted && !krw_kread_bulk_session_is_active())) {
+        NSString *route = refreshed ? @"bulk" : @"sealed";
         status = krw_kreadbuf(address, buffer, size);
         if (status == KRWStatusOK) {
             _lastReadError = @"";
             [self emit:[NSString stringWithFormat:
-                @"[TweakCore] kread recovered after bulk session refresh address=0x%llx age=%.0fs",
-                address, age]];
+                @"[TweakCore] kread recovered via %@ retry address=0x%llx age=%.0fs",
+                route, address, age]];
             return YES;
         }
         error = [krw_last_error() copy] ?: @"unknown";
         _lastReadError = error.length ? error : @"unknown";
     }
     [self emit:[NSString stringWithFormat:
-        @"[TweakCore] kread failed address=0x%llx size=0x%zx bulkOpen=%d age=%.0fs error=%@",
-        address, size, _bulkOpen ? 1 : 0, age, _lastReadError]];
+        @"[TweakCore] kread failed address=0x%llx size=0x%zx bulkOpen=%d active=%d age=%.0fs error=%@",
+        address, size, _bulkOpen ? 1 : 0,
+        krw_kread_bulk_session_is_active() ? 1 : 0, age, _lastReadError]];
     return NO;
 }
 
 - (NSArray<NSString *> *)diagnoseKernelReadsIncludingAllproc:(uint64_t)allproc {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    NSTimeInterval nextIn = _nextOpenAttemptUptime -
+        NSProcessInfo.processInfo.systemUptime;
     [lines addObject:[NSString stringWithFormat:
-        @"kread bulkOpen=%d sessionAge=%.0fs refreshes=%lu lastError=%@",
-        _bulkOpen ? 1 : 0, self.bulkSessionAgeSeconds,
+        @"kread bulkOpen=%d active=%d sessionAge=%.0fs refreshes=%lu openFailures=%lu nextOpenIn=%.0fs lastError=%@",
+        _bulkOpen ? 1 : 0, krw_kread_bulk_session_is_active() ? 1 : 0,
+        self.bulkSessionAgeSeconds,
         (unsigned long)_bulkSessionRefreshCount,
+        (unsigned long)_bulkFailureCount,
+        nextIn > 0 ? nextIn : 0,
         _lastReadError.length ? _lastReadError : @"none"]];
     if (!self.ready) return lines;
     uint64_t probes[5] = {

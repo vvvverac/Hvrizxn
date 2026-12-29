@@ -876,6 +876,9 @@ static void RCDiscoverThreadROTaskOffset(uint64_t tro, uint64_t task) {
 static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
                                uint64_t *procOut, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    /* Declared before the first goto: ARC rejects a jump past the
+     * initialization of a strong local on the way to the allproc label. */
+    NSError *chainError = nil;
     /* iPhone12,3 / 24B156 has no verified smr_hash descriptor.  Its
      * allproc static address is known, so use the allproc walk directly. */
     if (o->pid_hash_descriptor == 0) goto allproc;
@@ -941,7 +944,7 @@ static BOOL RCResolveProcByPID(pid_t wanted, uint64_t slide,
           (unsigned long long)mask, (unsigned long long)table,
           (unsigned long long)index, (unsigned long long)bucketAddr);
     uint64_t rawLink = 0;
-    NSError *chainError = nil;
+    chainError = nil;
     if (!RCRead64(bucketAddr, &rawLink, &chainError,
                   @"PID hash bucket")) {
         RCLog(gRCProcFindLogger,

@@ -35,6 +35,9 @@ final class AppModel: ObservableObject {
     @Published var isRespringing = false
     @Published var respringMessage: String?
     @Published var respringFailed = false
+    @Published var diagnosticsReport: String?
+    @Published var isRunningDiagnostics = false
+    @Published var showDiagnostics = false
 
     static let defaultRepos: [RepoSource] = [
         RepoSource(name: "Havoc", url: "https://havoc.app/",
@@ -545,6 +548,30 @@ final class AppModel: ObservableObject {
             appendLog("Uninstalled \(pkg.name)")
         } else {
             lastError = error?.localizedDescription
+        }
+    }
+
+    /// Asks the watcher for a full on-device diagnostic report: registered
+    /// tweaks and filters, which running apps match them, and what happens on
+    /// a live injection attempt into `target` (Preferences = Settings).
+    func runDiagnostics(target: String = "Preferences") {
+        guard !isRunningDiagnostics else { return }
+        isRunningDiagnostics = true
+        diagnosticsReport = nil
+        showDiagnostics = true
+        appendLog("Running tweak diagnostics…")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let watcher = TCWatcher.shared()
+            var report: String?
+            if AppModel.ensureKernelWatcher(watcher) {
+                report = watcher.tcSend("DIAG \(target)")
+            }
+            let text = report ?? "Could not reach the TweakCore watcher. Run Exploit from the main screen, then try again."
+            DispatchQueue.main.async {
+                self.isRunningDiagnostics = false
+                self.diagnosticsReport = text
+                self.appendLog("Tweak diagnostics ready")
+            }
         }
     }
 

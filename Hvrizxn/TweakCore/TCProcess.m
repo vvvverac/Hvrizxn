@@ -104,7 +104,7 @@ typedef struct {
     if (!kernel.ready || !head) return out;
     TCProcLayout layout = TCProcLayoutForCurrentTarget();
     if (!layout.pid) return out;
-    uint64_t proc = kernel.read64OrZero(head);
+    uint64_t proc = [kernel read64OrZero:head];
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t pid = [kernel read32OrZero:proc + layout.pid];
         if (pid > 1) {
@@ -116,7 +116,7 @@ typedef struct {
             info.uid = [self uidForPID:(pid_t)pid];
             if ([self isAllowedTarget:info]) [out addObject:info];
         }
-        uint64_t next = kernel.read64OrZero(proc + layout.next);
+        uint64_t next = [kernel read64OrZero:proc + layout.next];
         if (!next || next == proc) break;
         proc = next;
     }
@@ -129,7 +129,7 @@ typedef struct {
     if (!kernel.ready || !head || pid <= 1) return nil;
     TCProcLayout layout = TCProcLayoutForCurrentTarget();
     if (!layout.pid) return nil;
-    uint64_t proc = kernel.read64OrZero(head);
+    uint64_t proc = [kernel read64OrZero:head];
     for (unsigned i = 0; proc && i < 4096; ++i) {
         uint32_t found = [kernel read32OrZero:proc + layout.pid];
         if ((pid_t)found == pid) {
@@ -141,7 +141,7 @@ typedef struct {
             info.uid = [self uidForPID:pid];
             return info;
         }
-        uint64_t next = kernel.read64OrZero(proc + layout.next);
+        uint64_t next = [kernel read64OrZero:proc + layout.next];
         if (!next || next == proc) break;
         proc = next;
     }

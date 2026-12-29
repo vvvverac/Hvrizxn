@@ -186,11 +186,11 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
     }
     BOOL any = NO;
     NSString *pathShim = [self shimPathNamed:@"TweakCorePathShim.dylib"];
-    if ([[NSFileManager.defaultManager fileExistsAtPath:pathShim] boolValue]) {
+    if ([NSFileManager.defaultManager fileExistsAtPath:pathShim]) {
         [self injectDylibAtPath:pathShim intoPID:pid logBlock:logBlock error:nil];
     }
     NSString *compat = [self shimPathNamed:@"TweakCoreCompat.dylib"];
-    if ([[NSFileManager.defaultManager fileExistsAtPath:compat] boolValue]) {
+    if ([NSFileManager.defaultManager fileExistsAtPath:compat]) {
         [self injectDylibAtPath:compat intoPID:pid logBlock:logBlock error:nil];
     }
     for (NSDictionary *entry in [TCDeb.shared registeredTweaks]) {
@@ -213,7 +213,7 @@ static NSError *TCInjectError(NSInteger code, NSString *message) {
         return NO;
     }
     NSString *hook = [self shimPathNamed:@"TweakCoreHook.dylib"];
-    if (![[NSFileManager.defaultManager fileExistsAtPath:hook] boolValue]) {
+    if (![NSFileManager.defaultManager fileExistsAtPath:hook]) {
         if (error) *error = TCInjectError(21, @"SpringBoard hook dylib is missing");
         return NO;
     }

@@ -281,6 +281,9 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
     // but the init-time write64_max lines push them out of the fixed 60-line
     // tail, so echo that attempt verbatim between its RC DUO BEGIN and the
     // final hook result line.
+    NSData *logData = [NSData dataWithContentsOfFile:gTCWatcherLogPath];
+    NSString *logText = logData ? [[NSString alloc] initWithData:logData
+                                                        encoding:NSUTF8StringEncoding] : nil;
     if (logText.length) {
         NSArray<NSString *> *scanLines =
             [logText componentsSeparatedByString:@"\n"];
@@ -312,9 +315,6 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
     // Session lifecycle lines from anywhere in the log: the init-time
     // session open scrolls out of the tail once reads start, and it is the
     // first thing to check when reads fail.
-    NSData *logData = [NSData dataWithContentsOfFile:gTCWatcherLogPath];
-    NSString *logText = logData ? [[NSString alloc] initWithData:logData
-                                                        encoding:NSUTF8StringEncoding] : nil;
     if (logText.length) {
         NSArray<NSString *> *logLines = [logText componentsSeparatedByString:@"\n"];
         NSUInteger start = logLines.count > 60 ? logLines.count - 60 : 0;

@@ -160,6 +160,106 @@ static NSInteger TCWatcherSweepTweaks(BOOL force) {
     }];
 }
 
+static NSString *TCWatcherDescribeFilter(NSDictionary *filter) {
+    if (![filter isKindOfClass:NSDictionary.class] || filter.count == 0)
+        return @"all-processes";
+    NSData *json = [NSJSONSerialization dataWithJSONObject:filter options:0
+                                                     error:nil];
+    return json ? ([[NSString alloc] initWithData:json
+                                          encoding:NSUTF8StringEncoding] ?: @"?")
+                : filter.description;
+}
+
+// Human-readable on-device diagnostic: which payload root is in use, what the
+// tweak registry contains, which running apps match which tweak, and what
+// happens when TweakCore tries to inject into one target app (default
+// Preferences = Settings). Printed verbatim in the app's Diagnostics sheet.
+static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    TCVirtualFS *fs = TCVirtualFS.shared;
+    [lines addObject:[NSString stringWithFormat:
+        @"root=%@ realSystemPath=%@ watcherPid=%d",
+        fs.rootPath, fs.usingRealSystemPath ? @"YES" : @"NO", getpid()]];
+    TCKernel *kernel = TCKernel.shared;
+    [lines addObject:[NSString stringWithFormat:
+        @"krwReady=%d profile=%@ slide=0x%llx",
+        kernel.isReady ? 1 : 0, kernel.profileIdentifier ?: @"none",
+        kernel.kernelSlide]];
+    NSArray<NSDictionary *> *registry = [TCDeb.shared registeredTweaks];
+    [lines addObject:[NSString stringWithFormat:@"registeredTweaks=%lu",
+        (unsigned long)registry.count]];
+    NSUInteger idx = 0;
+    for (NSDictionary *entry in registry) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSString *path = [entry[@"path"] isKindOfClass:NSString.class]
+            ? entry[@"path"] : @"?";
+        [lines addObject:[NSString stringWithFormat:
+            @"  tweak[%lu] %@ enabled=%d exists=%d filter=%@",
+            (unsigned long)idx++, path.lastPathComponent,
+            [entry[@"enabled"] boolValue] ? 1 : 0,
+            [NSFileManager.defaultManager fileExistsAtPath:path] ? 1 : 0,
+            TCWatcherDescribeFilter(entry[@"filter"])]];
+    }
+    if (!kernel.isReady) {
+        [lines addObject:@"KRW is not ready in this watcher; run Exploit first."];
+        return [lines componentsJoinedByString:@"\n"];
+    }
+    TCInjector *injector = TCInjector.shared;
+    NSArray<TCProcessInfo *> *procs = [TCProcess.shared mobileProcesses];
+    [lines addObject:[NSString stringWithFormat:@"mobileProcesses=%lu",
+        (unsigned long)procs.count]];
+    TCProcessInfo *target = nil;
+    for (TCProcessInfo *proc in procs) {
+        @autoreleasepool {
+            BOOL springBoard = [proc.name isEqualToString:@"SpringBoard"];
+            NSString *exe = [injector executablePathForPID:proc.pid];
+            BOOL appBundle = [exe containsString:@".app/"];
+            if (!springBoard && !appBundle) continue;
+            NSString *bundle = exe ? [injector bundleIDForExecutablePath:exe] : nil;
+            BOOL matches = [injector processHasEnabledTweak:proc];
+            [lines addObject:[NSString stringWithFormat:
+                @"  pid=%d name=%@ uid=%u app=%@ bundle=%@ match=%d injected=%d exe=%@",
+                proc.pid, proc.name, (unsigned)proc.uid, appBundle ? @"YES" : @"NO",
+                bundle ?: @"?", matches ? @"YES" : @"NO",
+                [injector processWasInjected:proc] ? 1 : 0, exe ?: @"?"]];
+            if ([proc.name isEqualToString:targetName]) target = proc;
+        }
+    }
+    if (!target) {
+        [lines addObject:[NSString stringWithFormat:
+            @"target '%@' is not running / not in the mobile process list", targetName]];
+    } else {
+        [lines addObject:[NSString stringWithFormat:
+            @"--- live injection attempt into %@ (pid=%d, alreadyInjected=%d) ---",
+            target.name, target.pid,
+            [injector processWasInjected:target] ? 1 : 0]];
+        NSMutableArray<NSString *> *attempt = [NSMutableArray array];
+        NSError *injectError = nil;
+        BOOL ok = [injector injectRegisteredTweaksIntoPID:target.pid
+            logBlock:^(NSString *line) { [attempt addObject:line ?: @""]; }
+            error:&injectError];
+        for (NSString *line in attempt)
+            [lines addObject:[@"  > " stringByAppendingString:line]];
+        [lines addObject:[NSString stringWithFormat:@"result=%@%@",
+            ok ? @"OK" : @"FAILED",
+            ok ? @"" : [@" " stringByAppendingString:
+                injectError.localizedDescription ?: @"unknown"]]];
+    }
+    // Tail of the watcher log so earlier sweep results are visible too.
+    NSData *logData = [NSData dataWithContentsOfFile:gTCWatcherLogPath];
+    NSString *logText = logData ? [[NSString alloc] initWithData:logData
+                                                        encoding:NSUTF8StringEncoding] : nil;
+    if (logText.length) {
+        NSArray<NSString *> *logLines = [logText componentsSeparatedByString:@"\n"];
+        NSUInteger start = logLines.count > 60 ? logLines.count - 60 : 0;
+        [lines addObject:@"--- watcher.log (last lines) ---"];
+        for (NSUInteger i = start; i < logLines.count; ++i) {
+            if (logLines[i].length) [lines addObject:[@"  log| " stringByAppendingString:logLines[i]]];
+        }
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
 static NSString *TCWatcherDispatchCommand(NSString *command) {
     NSString *trimmed = [command stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -223,6 +323,17 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             return [NSString stringWithFormat:@"ERR %@",
                 error.localizedDescription ?: @"inject failed"];
         return @"OK injected";
+    }
+    if ([trimmed isEqualToString:@"DIAG"] || [trimmed hasPrefix:@"DIAG "]) {
+        NSString *target = @"Preferences";
+        if (trimmed.length > 5) {
+            NSString *arg = [[trimmed substringFromIndex:5]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (arg.length) target = arg;
+        }
+        NSString *report = TCWatcherDiagnosticReport(target);
+        TCTweakCoreWatcherLog(@"DIAG report generated");
+        return report.length ? report : @"(empty diagnostics)";
     }
     if ([trimmed isEqualToString:@"INJECTALL"]) {
         [TCInjector.shared resetInjectedProcessTracking];

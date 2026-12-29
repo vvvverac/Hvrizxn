@@ -396,7 +396,8 @@ static NSDictionary<NSString *, NSString *> *TCFallbackBundleIDs(void) {
                 // The hook dylib's constructor loads the path shim, the compat
                 // shim and every tweak whose filter matches SpringBoard.
                 NSError *hookError = nil;
-                ok = [self ensureSpringBoardHook:&hookError];
+                ok = [self ensureSpringBoardHook:&hookError
+                                         logBlock:logBlock];
                 if (ok) {
                     if (logBlock) logBlock(@"SpringBoard hook injected");
                 } else {
@@ -428,7 +429,8 @@ static NSDictionary<NSString *, NSString *> *TCFallbackBundleIDs(void) {
     return count;
 }
 
-- (BOOL)ensureSpringBoardHook:(NSError **)error {
+- (BOOL)ensureSpringBoardHook:(NSError **)error
+                       logBlock:(void (^)(NSString *line))logBlock {
     TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
     if (!sb) {
         if (error) *error = TCInjectError(20, @"SpringBoard is not running");
@@ -439,7 +441,8 @@ static NSDictionary<NSString *, NSString *> *TCFallbackBundleIDs(void) {
         if (error) *error = TCInjectError(21, @"SpringBoard hook dylib is missing");
         return NO;
     }
-    return [self injectDylibAtPath:hook intoPID:sb.pid logBlock:nil error:error];
+    return [self injectDylibAtPath:hook intoPID:sb.pid logBlock:logBlock
+                              error:error];
 }
 
 - (BOOL)tcRespring {

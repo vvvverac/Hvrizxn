@@ -72,6 +72,9 @@ FOUNDATION_EXPORT int krw_kreadbuf(uint64_t kaddr,
 /// Unavailable on the 24B156 socket targets after carrier setup.
 FOUNDATION_EXPORT int krw_kread_bulk_session_begin(void);
 FOUNDATION_EXPORT int krw_kread_bulk_session_end(void);
+/// YES while the acknowledged bulk read session is open (shared by every
+/// caller in the process: TweakCore reads and the Duo worker thread).
+FOUNDATION_EXPORT BOOL krw_kread_bulk_session_is_active(void);
 /// Exact aligned-qword store observed through an open bulk session.
 /// Unavailable on the 24B156 socket targets after carrier setup.
 FOUNDATION_EXPORT int krw_kwrite64_observed(uint64_t kaddr, uint64_t value);

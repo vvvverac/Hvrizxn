@@ -276,13 +276,35 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
             ok ? @"" : [@" " stringByAppendingString:
                 injectError.localizedDescription ?: @"unknown"]]];
     }
-    // Tail of the watcher log so earlier sweep results are visible too.
+    // Session lifecycle lines from anywhere in the log: the init-time
+    // session open scrolls out of the tail once reads start, and it is the
+    // first thing to check when reads fail.
     NSData *logData = [NSData dataWithContentsOfFile:gTCWatcherLogPath];
     NSString *logText = logData ? [[NSString alloc] initWithData:logData
                                                         encoding:NSUTF8StringEncoding] : nil;
     if (logText.length) {
         NSArray<NSString *> *logLines = [logText componentsSeparatedByString:@"\n"];
         NSUInteger start = logLines.count > 60 ? logLines.count - 60 : 0;
+        NSArray<NSString *> *sessionKeys = @[
+            @"KRW_API INIT", @"bulk_session_begin", @"bulk session begin",
+            @"pre-session ANE drain", @"Terminus ready", @"bulk_session_end",
+            @"bulk session end", @"bulk session reopened",
+            @"bulk session refresh", @"kread recovered"];
+        NSMutableArray<NSString *> *sessionLines = [NSMutableArray array];
+        for (NSString *line in logLines) {
+            if (sessionLines.count >= 14) break;
+            for (NSString *key in sessionKeys) {
+                if ([line containsString:key]) {
+                    [sessionLines addObject:line];
+                    break;
+                }
+            }
+        }
+        if (sessionLines.count) {
+            [lines addObject:@"--- watcher.log (session lifecycle lines) ---"];
+            for (NSString *line in sessionLines)
+                [lines addObject:[@"  log| " stringByAppendingString:line]];
+        }
         [lines addObject:@"--- watcher.log (last lines) ---"];
         for (NSUInteger i = start; i < logLines.count; ++i) {
             if (logLines[i].length) [lines addObject:[@"  log| " stringByAppendingString:logLines[i]]];

@@ -515,7 +515,7 @@ NSArray<TCDebPackage *> *TCParsePackagesIndex(NSData *data, NSString *repoURL,
         NSString *plist = [[dylibAbs stringByDeletingPathExtension]
             stringByAppendingPathExtension:@"plist"];
         NSDictionary *filter = nil;
-        if ([[NSFileManager.defaultManager fileExistsAtPath:plist] boolValue]) {
+        if ([NSFileManager.defaultManager fileExistsAtPath:plist]) {
             NSDictionary *plistDict = [NSDictionary dictionaryWithContentsOfFile:plist];
             if ([plistDict isKindOfClass:NSDictionary.class]) filter = plistDict[@"Filter"];
         }

@@ -19,8 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable TCProcessInfo *)processNamed:(NSString *)name;
 - (NSArray<TCProcessInfo *> *)mobileProcesses;
 - (BOOL)isAllowedTarget:(TCProcessInfo *)process;
-/// Text trace of the raw allproc walk (head address, raw/canonical pointer,
-/// first entries with pid/name/uid/allowed, stop reason) for the DIAG report.
+/// Text trace for the DIAG report: the libproc PID list, the kernel PID-hash
+/// lookup steps for SpringBoard/Preferences, and a bounded allproc list
+/// probe (head address, raw/canonical pointer, first few entries, stop).
 - (NSArray<NSString *> *)diagnoseAllprocWalk;
 @end
 

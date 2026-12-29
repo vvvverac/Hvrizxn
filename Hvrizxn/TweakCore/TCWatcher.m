@@ -19,6 +19,8 @@
 #import <dispatch/dispatch.h>
 #import <stdatomic.h>
 #import <pthread.h>
+#import <poll.h>
+#import <errno.h>
 #import <time.h>
 #import <sys/types.h>
 
@@ -146,6 +148,18 @@ static NSString *TCWatcherReadResponse(int fd, NSError **error) {
     return nil;
 }
 
+// Injects the tweak registry into every running mobile process that should
+// receive it (SpringBoard gets the spawn hook; other apps get their matching
+// dylibs directly through the KRW remote-call session). Without "force" this
+// is a no-op while no tweak is installed.
+static NSInteger TCWatcherSweepTweaks(BOOL force) {
+    if (!TCKernel.shared.isReady) return 0;
+    if (!force && [TCDeb.shared registeredTweaks].count == 0) return 0;
+    return [TCInjector.shared sweepRegisteredTweaksWithLogBlock:^(NSString *line) {
+        TCTweakCoreWatcherLog(line);
+    }];
+}
+
 static NSString *TCWatcherDispatchCommand(NSString *command) {
     NSString *trimmed = [command stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -166,11 +180,9 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
         NSError *error = nil;
         if (![k start:&error]) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"exploit failed"];
-        NSError *hookError = nil;
-        if (![TCInjector.shared ensureSpringBoardHook:&hookError]) {
-            TCTweakCoreWatcherLog([NSString stringWithFormat:
-                @"SpringBoard hook deferred: %@", hookError.localizedDescription]);
-        }
+        // Hook SpringBoard and load every installed tweak into the running
+        // apps it matches right away (SpringBoard itself, Settings, ...).
+        TCWatcherSweepTweaks(YES);
         return [NSString stringWithFormat:@"OK slide=0x%llx base=0x%llx",
             k.kernelSlide, k.kernelBase];
     }
@@ -183,9 +195,11 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             error:&error];
         if (!ok) return [NSString stringWithFormat:@"ERR %@",
             error.localizedDescription ?: @"install failed"];
-        TCProcessInfo *sb = [TCProcess.shared processNamed:@"SpringBoard"];
-        if (sb) [TCInjector.shared injectRegisteredTweaksIntoPID:sb.pid
-            logBlock:^(NSString *line) { TCTweakCoreWatcherLog(line); } error:nil];
+        // New dylibs were registered: reload the whole registry into every
+        // running process that should receive it (SpringBoard through the
+        // hook, every other matching app including Settings directly).
+        [TCInjector.shared resetInjectedProcessTracking];
+        TCWatcherSweepTweaks(YES);
         return @"OK installed";
     }
     if ([trimmed hasPrefix:@"INSPECT "]) {
@@ -209,6 +223,11 @@ static NSString *TCWatcherDispatchCommand(NSString *command) {
             return [NSString stringWithFormat:@"ERR %@",
                 error.localizedDescription ?: @"inject failed"];
         return @"OK injected";
+    }
+    if ([trimmed isEqualToString:@"INJECTALL"]) {
+        [TCInjector.shared resetInjectedProcessTracking];
+        NSInteger injected = TCWatcherSweepTweaks(YES);
+        return [NSString stringWithFormat:@"OK injected=%ld", (long)injected];
     }
     if ([trimmed isEqualToString:@"RESPRING"]) {
         NSError *error = nil;
@@ -240,7 +259,20 @@ static void TCWatcherHandleClient(int client) {
     NSData *data = [response dataUsingEncoding:NSUTF8StringEncoding];
     TCWatcherSendAll(client, data.bytes, data.length);
     TCWatcherSendAll(client, kTCWatcherEnd, strlen(kTCWatcherEnd));
-    if ([command isEqualToString:@"SHUTDOWN"]) exit(0);
+    // After a respring whose remote kill was launched from inside
+    // SpringBoard the watcher must exit even if the reply was ERR (for
+    // example SpringBoard took slightly longer than the poll window to die):
+    // its Duo session thread is parked in the dead task for good.
+    BOOL shouldExit = [command isEqualToString:@"SHUTDOWN"] ||
+        ([command hasPrefix:@"RESPRING"] && TCInjectorRespringNeedsWatcherExit());
+    if (shouldExit && TCTweakCoreIsWatcherInvocation()) {
+        // Detached watcher only: when the respring had to be fired from
+        // inside SpringBoard the thread that issued it stays parked in the
+        // dead task, so release the port for a fresh watcher (the app re-runs
+        // the exploit on demand). Never exit when serving inside the app.
+        close(client);
+        exit(0);
+    }
     close(client);
 }
 
@@ -267,45 +299,60 @@ static void TCWatcherHandleClient(int client) {
         return;
     }
     TCTweakCoreWatcherLog(@"Watcher listening on 127.0.0.1:47211");
-    int client = accept(listener, NULL, NULL);
-    if (client >= 0) TCWatcherHandleClient(client);
     while (YES) {
-        client = accept(listener, NULL, NULL);
-        if (client >= 0) TCWatcherHandleClient(client);
+        // Wait up to 1.5 s for a command, otherwise run an automatic sweep so
+        // tweaks also reach apps that are launched after the exploit or after
+        // a package was installed (for example Settings for Colorant).
+        struct pollfd pfd = {.fd = listener, .events = POLLIN, .revents = 0};
+        int ready = poll(&pfd, 1, 1500);
+        if (ready > 0 && (pfd.revents & POLLIN)) {
+            int client = accept(listener, NULL, NULL);
+            if (client >= 0) TCWatcherHandleClient(client);
+        } else if (ready == 0) {
+            @autoreleasepool {
+                TCWatcherSweepTweaks(NO);
+            }
+        } else if (errno != EINTR) {
+            usleep(100000);
+        }
     }
 }
 
 - (BOOL)ensureRunning:(NSError **)error {
     [TCVirtualFS.shared prepareDirectories:nil];
     if ([self sendCommand:@"PING" error:nil] != nil) return YES;
-    if (!atomic_exchange_explicit(&gTCWatcherStarted, YES,
-                                  memory_order_acq_rel)) {
-        char exe[PATH_MAX] = {0};
-        uint32_t size = sizeof(exe);
-        if (_NSGetExecutablePath(exe, &size) == 0) {
-            pid_t pid = 0;
-            const char *argv[] = {exe, "--tc-watcher", NULL};
-            posix_spawnattr_t attr;
-            posix_spawnattr_init(&attr);
-            posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
-            int rc = posix_spawn(&pid, exe, NULL, &attr,
-                                 (char *const *)argv, environ);
-            posix_spawnattr_destroy(&attr);
-            if (rc == 0) TCTweakCoreWatcherLog(
-                [NSString stringWithFormat:@"Spawned detached watcher pid=%d", pid]);
-        }
-        if ([self sendCommand:@"PING" error:nil] == nil) {
-            dispatch_async(dispatch_get_global_queue(
-                QOS_CLASS_USER_INITIATED, 0), ^{
-                [TCWatcher runServerForever];
-            });
-            for (int i = 0; i < 20; ++i) {
-                if ([self sendCommand:@"PING" error:nil]) break;
-                usleep(50000);
-            }
-        }
+
+    // The previous watcher may have exited (for example after a respring
+    // that had to fire the kill from inside SpringBoard), so always try a
+    // fresh detached watcher instead of latching "already started" for the
+    // lifetime of this process. TCWatcherConnect already retries for ~4 s,
+    // which covers the child process starting up.
+    char exe[PATH_MAX] = {0};
+    uint32_t size = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &size) == 0) {
+        pid_t pid = 0;
+        const char *argv[] = {exe, "--tc-watcher", NULL};
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+        int rc = posix_spawn(&pid, exe, NULL, &attr,
+                             (char *const *)argv, environ);
+        posix_spawnattr_destroy(&attr);
+        if (rc == 0) TCTweakCoreWatcherLog(
+            [NSString stringWithFormat:@"Spawned detached watcher pid=%d", pid]);
     }
     if ([self sendCommand:@"PING" error:nil]) return YES;
+
+    // No detached watcher came up: serve inside this process (once).
+    static atomic_flag inProcessStarted = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&inProcessStarted)) {
+        atomic_store_explicit(&gTCWatcherStarted, YES, memory_order_relaxed);
+        dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+            [TCWatcher runServerForever];
+        });
+        if ([self sendCommand:@"PING" error:nil]) return YES;
+    }
     if (error) *error = [NSError errorWithDomain:@"TweakCore.Watcher"
         code:5 userInfo:@{NSLocalizedDescriptionKey: @"watcher failed to start"}];
     return NO;

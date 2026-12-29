@@ -19,6 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable TCProcessInfo *)processNamed:(NSString *)name;
 - (NSArray<TCProcessInfo *> *)mobileProcesses;
 - (BOOL)isAllowedTarget:(TCProcessInfo *)process;
+/// Text trace of the raw allproc walk (head address, raw/canonical pointer,
+/// first entries with pid/name/uid/allowed, stop reason) for the DIAG report.
+- (NSArray<NSString *> *)diagnoseAllprocWalk;
 @end
 
 NS_ASSUME_NONNULL_END

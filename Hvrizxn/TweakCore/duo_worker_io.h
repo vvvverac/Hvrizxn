@@ -81,9 +81,15 @@ BOOL RCDuoWorkerIOTROBegin(RCDuoWorkerIO *io,
 BOOL RCDuoWorkerIOTROFinish(RCDuoWorkerIO *io,
                              RCDuoTROResult *result, NSError **error);
 /// After the helper has returned from thread_set_exception_ports, tell the
-/// autonomous worker to set the prevalidated AST word. Commands and results
-/// use fixed, sequence-bound frames and nonblocking timed transfers.
-BOOL RCDuoWorkerIOTROTrigger(RCDuoWorkerIO *io, NSError **error);
+/// autonomous worker to arm the trigger. The controller re-reads the live
+/// target AST qword (and, when the target is active on a CPU, that CPU's
+/// pending AST qword) and passes those fresh values here; the worker still
+/// validates them against the prevalidated plan before its max-stores.
+/// Commands and results use fixed, sequence-bound frames and nonblocking
+/// timed transfers.
+BOOL RCDuoWorkerIOTROTrigger(RCDuoWorkerIO *io, uint64_t triggerAddress,
+                             uint64_t triggerValue, uint64_t auxAddress,
+                             uint64_t auxValue, NSError **error);
 /// Restore the two prevalidated target words while the exception target is
 /// parked, drain the worker carrier, and retire the autonomous script.
 BOOL RCDuoWorkerIOTRORestore(RCDuoWorkerIO *io, NSError **error);

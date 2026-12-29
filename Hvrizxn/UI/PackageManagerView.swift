@@ -33,7 +33,7 @@ struct PackageManagerView: View {
                         ContentUnavailableView(
                             "No Packages",
                             systemImage: "shippingbox",
-                            description: Text("Refresh sources or share a .deb file into Hvrizxn.")
+                            description: Text("Refresh sources or share a .deb file into regen.")
                         )
                     } else {
                         ForEach(filteredPackages) { pkg in
@@ -46,6 +46,7 @@ struct PackageManagerView: View {
                         }
                     }
                 }
+                .scrollContentBackground(.hidden)
                 .listStyle(.insetGrouped)
                 .navigationTitle("Packages")
                 .searchable(text: $query, prompt: "Search tweaks")
@@ -110,6 +111,7 @@ struct PackageManagerView: View {
                         Text("Shows the installed tweak dylibs and their filters, which running apps match them, and the exact error if TweakCore cannot inject into Settings (Preferences).")
                     }
                 }
+                .scrollContentBackground(.hidden)
                 .navigationTitle("Sources")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -154,6 +156,7 @@ struct PackageManagerView: View {
                         }
                     }
                 }
+                .scrollContentBackground(.hidden)
                 .navigationTitle("Installed")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -184,6 +187,7 @@ struct PackageManagerView: View {
             .tabItem { Label("Installed", systemImage: "checkmark.circle.fill") }
             .tag(2)
         }
+        .background(SnowfallBackground().ignoresSafeArea())
         .tint(Color(red: 0.53, green: 0.36, blue: 1.0))
         .sheet(item: $model.selectedPackage) { pkg in
             DebDetailView(package: pkg)

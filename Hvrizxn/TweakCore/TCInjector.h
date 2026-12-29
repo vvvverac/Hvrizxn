@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "TCProcess.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -23,6 +24,15 @@ NS_ASSUME_NONNULL_BEGIN
 /// Forgets which processes were already injected, so the next sweep reloads
 /// the registry into them (used after installing or removing a package).
 - (void)resetInjectedProcessTracking;
+/// YES when the sweep already injected `proc` since the last reset.
+- (BOOL)processWasInjected:(TCProcessInfo *)proc;
+/// YES when at least one enabled tweak's Executables/Bundles filter allows proc.
+- (BOOL)processHasEnabledTweak:(TCProcessInfo *)proc;
+/// Path of the running executable for pid (proc_pidpath), nil if unavailable.
+- (nullable NSString *)executablePathForPID:(pid_t)pid;
+/// Bundle identifier from the Info.plist next to the executable (falls back to
+/// a built-in table when the plist cannot be read from this sandbox).
+- (nullable NSString *)bundleIDForExecutablePath:(NSString *)execPath;
 - (BOOL)ensureSpringBoardHook:(NSError **)error;
 - (BOOL)respringSpringBoard:(NSError **)error;
 - (BOOL)tcRespring;

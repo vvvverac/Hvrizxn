@@ -276,6 +276,39 @@ static NSString *TCWatcherDiagnosticReport(NSString *targetName) {
             ok ? @"" : [@" " stringByAppendingString:
                 injectError.localizedDescription ?: @"unknown"]]];
     }
+    // The last SpringBoard hook attempt (run by the sweep right after
+    // EXPLOIT). Its RC DUO lines are written to watcher.log as they happen,
+    // but the init-time write64_max lines push them out of the fixed 60-line
+    // tail, so echo that attempt verbatim between its RC DUO BEGIN and the
+    // final hook result line.
+    if (logText.length) {
+        NSArray<NSString *> *scanLines =
+            [logText componentsSeparatedByString:@"\n"];
+        NSInteger attemptEnd = -1, attemptStart = -1;
+        for (NSInteger i = (NSInteger)scanLines.count - 1; i >= 0; --i) {
+            NSString *line = scanLines[(NSUInteger)i];
+            if ([line containsString:@"SpringBoard hook injected"] ||
+                [line containsString:@"SpringBoard hook failed"]) {
+                attemptEnd = i;
+                break;
+            }
+        }
+        if (attemptEnd >= 0) {
+            for (NSInteger i = attemptEnd; i >= 0 && attemptEnd - i < 240; --i) {
+                if ([scanLines[(NSUInteger)i] containsString:@"RC DUO BEGIN"]) {
+                    attemptStart = i;
+                    break;
+                }
+            }
+            if (attemptStart < 0) attemptStart = MAX(0, attemptEnd - 40);
+            [lines addObject:@"--- watcher.log (last SpringBoard hook attempt) ---"];
+            for (NSInteger i = attemptStart; i <= attemptEnd; ++i) {
+                NSString *line = scanLines[(NSUInteger)i];
+                if (line.length)
+                    [lines addObject:[@"  rc| " stringByAppendingString:line]];
+            }
+        }
+    }
     // Session lifecycle lines from anywhere in the log: the init-time
     // session open scrolls out of the tail once reads start, and it is the
     // first thing to check when reads fail.

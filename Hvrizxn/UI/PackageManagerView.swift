@@ -58,8 +58,16 @@ struct PackageManagerView: View {
                         }
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Respring") { model.respring() }
-                            .font(.footnote.weight(.semibold))
+                        Button {
+                            model.respring()
+                        } label: {
+                            if model.isRespringing {
+                                ProgressView()
+                            } else {
+                                Text("Respring").font(.footnote.weight(.semibold))
+                            }
+                        }
+                        .disabled(model.isRespringing)
                     }
                 }
             }
@@ -127,8 +135,27 @@ struct PackageManagerView: View {
                 .navigationTitle("Installed")
                 .toolbar {
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Respring") { model.respring() }
-                            .font(.footnote.weight(.semibold))
+                        Button {
+                            model.respring()
+                        } label: {
+                            if model.isRespringing {
+                                ProgressView()
+                            } else {
+                                Text("Respring").font(.footnote.weight(.semibold))
+                            }
+                        }
+                        .disabled(model.isRespringing)
+                    }
+                }
+                .safeAreaInset(edge: .bottom) {
+                    if let message = model.respringMessage {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(model.respringFailed ? .red : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(.ultraThinMaterial)
                     }
                 }
             }

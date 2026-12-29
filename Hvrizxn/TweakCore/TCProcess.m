@@ -2,6 +2,8 @@
 #import "TCKernel.h"
 #import "duo_milestone.h"
 #import "offsets_24a94425.h"
+#import <stdlib.h>
+#import <string.h>
 
 // Process layout comes from the active target's RemoteCall offset table in
 // offsets_24a94425.h (allproc, proc_pid, proc_name, proc_task,
@@ -9,7 +11,11 @@
 // iPhone16,1/16,2 on 24A446, plus the older rows) is described there, so an
 // unknown machine/build yields allproc == 0 and process lookup stays off.
 enum { TCProcPIDTBSDINFO = 3 };
+// libproc is present on iOS, but its declarations are omitted from the
+// iPhoneOS SDK. proc_listallpids returns the list of running PIDs without
+// any kernel read; proc_pidinfo describes each one (name, uid).
 extern int proc_pidinfo(int, int, uint64_t, void *, int);
+extern int proc_listallpids(void *buffer, int buffersize);
 
 typedef struct {
     uint32_t pid;
@@ -25,6 +31,17 @@ typedef struct {
 static uint64_t TCProcCanonicalPointer(uint64_t raw) {
     if (!raw) return 0;
     return RCDuoWorkerCanonicalizePointer(raw);
+}
+
+// Same xnu PID mixer used by the kernel's proc hash table (and by the Duo
+// RCResolveProcByPID hash lookup).
+static uint32_t TCProcPIDHash(uint32_t pid) {
+    pid ^= pid >> 16;
+    pid *= UINT32_C(0x7feb352d);
+    pid ^= pid >> 15;
+    pid *= UINT32_C(0x846ca68b);
+    pid ^= pid >> 16;
+    return pid;
 }
 
 // Returns a zeroed layout when the running machine/build has no RemoteCall
@@ -67,6 +84,25 @@ typedef struct {
     uint64_t startMicroseconds;
 } TCProcBSDInfo;
 
+_Static_assert(sizeof(TCProcBSDInfo) == 136, "unexpected proc_bsdinfo ABI");
+
+// proc_bsdinfo carries the long name in name[32] and the short comm in
+// command[16]; both may be unterminated or space padded.
+static NSString *TCProcBSDName(const TCProcBSDInfo *info) {
+    const char *source = info->name;
+    size_t limit = sizeof(info->name);
+    if (strnlen(info->name, limit) == 0) {
+        source = info->command;
+        limit = sizeof(info->command);
+    }
+    size_t length = strnlen(source, limit);
+    while (length && (source[length - 1] == ' ' || source[length - 1] == '\t'))
+        --length;
+    if (!length) return @"";
+    return [[NSString alloc] initWithBytes:source length:length
+                                  encoding:NSUTF8StringEncoding] ?: @"";
+}
+
 @implementation TCProcessInfo
 @end
 
@@ -88,6 +124,14 @@ typedef struct {
     return offsets->allproc + kernel.kernelSlide;
 }
 
+- (BOOL)bsdInfoForPID:(pid_t)pid info:(TCProcBSDInfo *)info {
+    if (pid <= 0 || !info) return NO;
+    memset(info, 0, sizeof(*info));
+    int copied = proc_pidinfo(pid, TCProcPIDTBSDINFO, 0, info,
+                              (int)sizeof(*info));
+    return copied == (int)sizeof(*info) && info->pid == (uint32_t)pid;
+}
+
 - (NSString *)nameAtProc:(uint64_t)proc
                   offset:(uint32_t)nameOffset {
     char name[17] = {0};
@@ -100,35 +144,185 @@ typedef struct {
 
 - (uid_t)uidForPID:(pid_t)pid {
     TCProcBSDInfo info = {0};
-    int copied = proc_pidinfo(pid, TCProcPIDTBSDINFO, 0, &info,
-                              (int)sizeof(info));
-    if (copied == (int)sizeof(info) && info.pid == (uint32_t)pid)
-        return info.uid;
-    return (uid_t)-1;
+    return [self bsdInfoForPID:pid info:&info] ? info.uid : (uid_t)-1;
 }
 
-- (NSArray<TCProcessInfo *> *)mobileProcesses {
+// Resolve pid -> struct proc through the kernel's SMR PID hash table:
+//   descriptor: 0x00ff000000000000 | table pointer, shift/mask in bits 48+
+//   bucket:     table + (hash(pid) & mask) * 8, an smrq_slink chain threaded
+//               through proc.p_pid_hash_link (proc + 0xa0)
+// Three reads on the fast path instead of a full allproc walk.
+- (uint64_t)hashProcForPID:(pid_t)pid
+                     trace:(NSMutableArray<NSString *> *)trace {
+    TCKernel *kernel = TCKernel.shared;
+    const KRWDuoRemoteCallOffsets *o =
+        KRWDuoRemoteCallOffsetsForCurrentTarget();
+    if (!kernel.ready || !o || !o->pid_hash_descriptor || pid <= 1) {
+        if (trace) [trace addObject:
+            @"hash skipped: no PID hash descriptor for this target"];
+        return 0;
+    }
+    uint64_t descriptorAddress = o->pid_hash_descriptor + kernel.kernelSlide;
+    uint64_t descriptor = 0;
+    if (![kernel read64:descriptorAddress value:&descriptor]) {
+        if (trace) [trace addObject:[NSString stringWithFormat:
+            @"hash descriptor FAILED addr=0x%llx err=%@",
+            descriptorAddress, kernel.lastReadError.length
+                ? kernel.lastReadError : @"unknown"]];
+        return 0;
+    }
+    unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
+    uint64_t mask = UINT64_MAX >> shift;
+    BOOL shapeOK = shift >= 32 && shift <= 63 && mask >= 7 &&
+        mask <= UINT32_MAX && (mask & (mask + 1)) == 0;
+    uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+    uint64_t index = shapeOK ?
+        (TCProcPIDHash((uint32_t)pid) & (uint32_t)mask) : 0;
+    BOOL tableOK = shapeOK && TCProcCanonicalPointer(table) == table &&
+        index <= mask;
+    if (trace) [trace addObject:[NSString stringWithFormat:
+        @"hash pid=%d descAddr=0x%llx desc=0x%016llx shift=%u mask=0x%llx table=0x%llx index=0x%llx decodes=%d",
+        pid, descriptorAddress, descriptor, shift,
+        (unsigned long long)mask, table, index,
+        shapeOK ? 1 : 0]];
+    if (!tableOK) {
+        if (trace) [trace addObject:
+            @"hash descriptor does not decode as a PID hash table"];
+        return 0;
+    }
+    uint64_t bucket = table + index * sizeof(uint64_t);
+    uint64_t rawLink = 0;
+    if (![kernel read64:bucket value:&rawLink]) {
+        if (trace) [trace addObject:[NSString stringWithFormat:
+            @"hash bucket FAILED addr=0x%llx err=%@", bucket,
+            kernel.lastReadError.length ? kernel.lastReadError : @"unknown"]];
+        return 0;
+    }
+    uint64_t first = rawLink;
+    for (unsigned chain = 0; chain < 24 && rawLink; ++chain) {
+        uint64_t link = TCProcCanonicalPointer(rawLink);
+        if (!link || link < o->proc_pid_hash_link) break;
+        uint64_t proc = link - o->proc_pid_hash_link;
+        uint32_t found = 0;
+        if (![kernel readAddress:proc + o->proc_pid buffer:&found
+                            size:sizeof(found)]) break;
+        if (found == (uint32_t)pid) {
+            [trace addObject:[NSString stringWithFormat:
+                @"hash HIT pid=%d proc=0x%llx bucket=0x%llx chain=%u",
+                pid, proc, bucket, chain]];
+            return proc;
+        }
+        uint64_t nextRaw = 0;
+        if (![kernel read64:link value:&nextRaw]) break;
+        rawLink = nextRaw;
+    }
+    if (trace) [trace addObject:[NSString stringWithFormat:
+        @"hash MISS pid=%d bucket=0x%llx first=0x%016llx", pid, bucket, first]];
+    return 0;
+}
+
+// Bounded fallback used only when the PID hash lookup yields nothing.
+- (uint64_t)walkProcForPID:(pid_t)pid maxEntries:(unsigned)maxEntries {
+    TCKernel *kernel = TCKernel.shared;
+    uint64_t head = self.allprocAddress;
+    if (!kernel.ready || !head || pid <= 1) return 0;
+    TCProcLayout layout = TCProcLayoutForCurrentTarget();
+    if (!layout.pid) return 0;
+    uint64_t rawHead = 0;
+    if (![kernel read64:head value:&rawHead]) return 0;
+    uint64_t proc = TCProcCanonicalPointer(rawHead);
+    for (unsigned i = 0; proc && i < maxEntries; ++i) {
+        uint32_t found = 0;
+        if (![kernel readAddress:proc + layout.pid buffer:&found
+                            size:sizeof(found)]) break;
+        if ((pid_t)found == pid) return proc;
+        uint64_t rawNext = 0;
+        if (![kernel read64:proc + layout.next value:&rawNext]) break;
+        uint64_t next = TCProcCanonicalPointer(rawNext);
+        if (!next || next == proc) break;
+        proc = next;
+    }
+    return 0;
+}
+
+- (NSArray<NSNumber *> *)allPIDs {
+    NSMutableArray<NSNumber *> *out = [NSMutableArray array];
+    int bytes = proc_listallpids(NULL, 0);
+    int capacity = (bytes > 0 ? bytes : 0) + 4096;
+    if (capacity < 4096) capacity = 4096;
+    pid_t *pids = calloc(1, (size_t)capacity);
+    if (!pids) return @[];
+    int got = proc_listallpids(pids, capacity);
+    if (got > 0) {
+        int slots = capacity / (int)sizeof(pid_t);
+        for (int i = 0; i < slots; ++i) {
+            if (pids[i] > 0) [out addObject:@(pids[i])];
+        }
+    }
+    free(pids);
+    return out;
+}
+
+// Slow-path enumeration if proc_listallpids is unavailable: bounded allproc
+// walk, reading p_pid for each entry and the name only for mobile processes.
+- (NSArray<TCProcessInfo *> *)walkMobileProcesses {
     NSMutableArray<TCProcessInfo *> *out = [NSMutableArray array];
     TCKernel *kernel = TCKernel.shared;
     uint64_t head = self.allprocAddress;
     if (!kernel.ready || !head) return out;
     TCProcLayout layout = TCProcLayoutForCurrentTarget();
     if (!layout.pid) return out;
-    uint64_t proc = TCProcCanonicalPointer([kernel read64OrZero:head]);
-    for (unsigned i = 0; proc && i < 4096; ++i) {
-        uint32_t pid = [kernel read32OrZero:proc + layout.pid];
+    uint64_t rawHead = 0;
+    if (![kernel read64:head value:&rawHead]) return out;
+    uint64_t proc = TCProcCanonicalPointer(rawHead);
+    for (unsigned i = 0; proc && i < 1024; ++i) {
+        uint32_t pid = 0;
+        if (![kernel readAddress:proc + layout.pid buffer:&pid
+                            size:sizeof(pid)]) break;
         if (pid > 1) {
+            TCProcBSDInfo bsd = {0};
+            BOOL haveBSD = [self bsdInfoForPID:(pid_t)pid info:&bsd];
+            uid_t uid = haveBSD ? bsd.uid : (uid_t)-1;
             TCProcessInfo *info = [TCProcessInfo new];
             info.pid = (pid_t)pid;
             info.procAddress = proc;
             info.taskAddress = layout.task ? proc + layout.task : 0;
-            info.name = [self nameAtProc:proc offset:layout.name];
-            info.uid = [self uidForPID:(pid_t)pid];
-            if ([self isAllowedTarget:info]) [out addObject:info];
+            info.uid = uid;
+            // Root daemons are never targets: do not spend a kernel read on
+            // their name. Only mobile processes and unknown-uid entries need
+            // the kernel name.
+            if (uid == 501 || uid == (uid_t)-1) {
+                info.name = [self nameAtProc:proc offset:layout.name];
+                if (!info.name.length && haveBSD)
+                    info.name = TCProcBSDName(&bsd);
+                if ([self isAllowedTarget:info]) [out addObject:info];
+            }
         }
-        uint64_t next = TCProcCanonicalPointer([kernel read64OrZero:proc + layout.next]);
+        uint64_t rawNext = 0;
+        if (![kernel read64:proc + layout.next value:&rawNext]) break;
+        uint64_t next = TCProcCanonicalPointer(rawNext);
         if (!next || next == proc) break;
         proc = next;
+    }
+    return out;
+}
+
+- (NSArray<TCProcessInfo *> *)mobileProcesses {
+    NSMutableArray<TCProcessInfo *> *out = [NSMutableArray array];
+    NSArray<NSNumber *> *pids = [self allPIDs];
+    if (!pids.count) return [self walkMobileProcesses];
+    for (NSNumber *number in pids) {
+        @autoreleasepool {
+            pid_t pid = (pid_t)number.intValue;
+            if (pid <= 1) continue;
+            TCProcBSDInfo bsd = {0};
+            if (![self bsdInfoForPID:pid info:&bsd]) continue;
+            TCProcessInfo *info = [TCProcessInfo new];
+            info.pid = pid;
+            info.uid = bsd.uid;
+            info.name = TCProcBSDName(&bsd);
+            if ([self isAllowedTarget:info]) [out addObject:info];
+        }
     }
     return out;
 }
@@ -141,39 +335,55 @@ typedef struct {
     [lines addObject:[NSString stringWithFormat:
         @"walk layout pid=0x%x name=0x%x task=0x%x next=0x%x",
         layout.pid, layout.name, layout.task, layout.next]];
+    // PID hash resolution for the two processes TweakCore cares about: this
+    // is the same lookup processForPID uses, with every step printed.
+    NSArray<NSString *> *targets = @[@"SpringBoard", @"Preferences"];
+    NSArray<TCProcessInfo *> *mobile = [self mobileProcesses];
+    [lines addObject:[NSString stringWithFormat:
+        @"walk libproc pids=%lu mobile=%lu", (unsigned long)[self allPIDs].count,
+        (unsigned long)mobile.count]];
+    for (NSString *target in targets) {
+        pid_t pid = 0;
+        for (TCProcessInfo *info in mobile) {
+            if ([info.name isEqualToString:target]) { pid = info.pid; break; }
+        }
+        if (pid <= 1) {
+            [lines addObject:[NSString stringWithFormat:
+                @"walk hash target=%@ not-running", target]];
+            continue;
+        }
+        [lines addObject:[NSString stringWithFormat:
+            @"walk hash target=%@ pid=%d", target, (int)pid]];
+        [self hashProcForPID:pid trace:lines];
+    }
     if (!kernel.ready || !head) {
         [lines addObject:[NSString stringWithFormat:
             @"walk skipped ready=%d head=0x%llx", kernel.ready ? 1 : 0, head]];
         return lines;
     }
+    // Bounded raw list probe: enough to show whether allproc itself reads and
+    // chains, without spending hundreds of ANE retargets on a full walk.
+    enum { kDiagWalkLimit = 8 };
     uint64_t rawHead = 0;
     BOOL readOK = [kernel read64:head value:&rawHead];
     uint64_t proc = readOK ? TCProcCanonicalPointer(rawHead) : 0;
     [lines addObject:[NSString stringWithFormat:
         @"walk head=0x%llx readOK=%d raw=0x%016llx canonical=0x%llx",
         head, readOK ? 1 : 0, rawHead, proc]];
-    NSString *stop = proc ? @"limit-or-list-end"
+    NSString *stop = proc ? @"list-end-or-limit"
         : (readOK ? @"head-not-a-kernel-pointer" : @"head-read-failed");
     unsigned count = 0;
-    for (unsigned i = 0; proc && i < 4096; ++i) {
+    for (unsigned i = 0; proc && i < kDiagWalkLimit; ++i) {
         uint32_t pid = 0;
         BOOL pidOK = [kernel readAddress:proc + layout.pid
                                   buffer:&pid size:sizeof(pid)];
-        NSString *name = pidOK ? [self nameAtProc:proc offset:layout.name] : @"";
-        uid_t uid = pidOK ? [self uidForPID:(pid_t)pid] : (uid_t)-1;
-        TCProcessInfo *probe = [TCProcessInfo new];
-        probe.pid = (pid_t)pid;
-        probe.procAddress = proc;
-        probe.name = name ?: @"";
-        probe.uid = uid;
-        BOOL allowed = pidOK && [self isAllowedTarget:probe];
-        if (i < 10) {
-            [lines addObject:[NSString stringWithFormat:
-                @"walk[%u] proc=0x%llx pid=%d pidOK=%d name=%@ uid=%d allowed=%d",
-                i, proc, (int)pid, pidOK ? 1 : 0,
-                name.length ? name : @"?", (int)uid, allowed ? 1 : 0]];
-        }
+        if (!pidOK) { stop = @"pid-read-failed"; break; }
+        NSString *name = [self nameAtProc:proc offset:layout.name];
+        uid_t uid = [self uidForPID:(pid_t)pid];
         count++;
+        [lines addObject:[NSString stringWithFormat:
+            @"walk[%u] proc=0x%llx pid=%d name=%@ uid=%d",
+            i, proc, (int)pid, name.length ? name : @"?", (int)uid]];
         uint64_t rawNext = 0;
         if (![kernel read64:proc + layout.next value:&rawNext]) {
             stop = @"next-read-failed";
@@ -185,40 +395,45 @@ typedef struct {
         if (next == proc) { stop = @"next-self-loop"; break; }
         proc = next;
     }
-    if (count >= 4096) stop = @"iteration-limit";
-    [lines addObject:[NSString stringWithFormat:@"walk done entries=%u stop=%@",
+    if (count >= kDiagWalkLimit && [stop isEqualToString:@"list-end-or-limit"])
+        stop = @"probe-limit";
+    [lines addObject:[NSString stringWithFormat:@"walk probe entries=%u stop=%@",
         count, stop]];
     return lines;
 }
 
 - (nullable TCProcessInfo *)processForPID:(pid_t)pid {
     TCKernel *kernel = TCKernel.shared;
-    uint64_t head = self.allprocAddress;
-    if (!kernel.ready || !head || pid <= 1) return nil;
+    if (!kernel.ready || pid <= 1) return nil;
     TCProcLayout layout = TCProcLayoutForCurrentTarget();
-    if (!layout.pid) return nil;
-    uint64_t proc = TCProcCanonicalPointer([kernel read64OrZero:head]);
-    for (unsigned i = 0; proc && i < 4096; ++i) {
-        uint32_t found = [kernel read32OrZero:proc + layout.pid];
-        if ((pid_t)found == pid) {
-            TCProcessInfo *info = [TCProcessInfo new];
-            info.pid = pid;
-            info.procAddress = proc;
-            info.taskAddress = layout.task ? proc + layout.task : 0;
-            info.name = [self nameAtProc:proc offset:layout.name];
-            info.uid = [self uidForPID:pid];
-            return info;
-        }
-        uint64_t next = TCProcCanonicalPointer([kernel read64OrZero:proc + layout.next]);
-        if (!next || next == proc) break;
-        proc = next;
-    }
-    return nil;
+    if (!layout.pid || !layout.task) return nil;
+
+    TCProcBSDInfo bsd = {0};
+    BOOL haveBSD = [self bsdInfoForPID:pid info:&bsd];
+    TCProcessInfo *info = [TCProcessInfo new];
+    info.pid = pid;
+    info.uid = haveBSD ? bsd.uid : (uid_t)-1;
+    info.name = haveBSD ? TCProcBSDName(&bsd) : @"";
+    // A described process that is not a mobile target (root daemon, our own
+    // watcher, ...) is rejected before any kernel read is spent on it.
+    if (haveBSD && ![self isAllowedTarget:info]) return nil;
+
+    uint64_t proc = [self hashProcForPID:pid trace:nil];
+    if (!proc) proc = [self walkProcForPID:pid maxEntries:512];
+    if (!proc) return nil;
+    NSString *kernelName = [self nameAtProc:proc offset:layout.name];
+    if (kernelName.length) info.name = kernelName;
+    info.procAddress = proc;
+    info.taskAddress = proc + layout.task;
+    if (![self isAllowedTarget:info]) return nil;
+    return info;
 }
 
 - (nullable TCProcessInfo *)processNamed:(NSString *)name {
+    if (!name.length) return nil;
     for (TCProcessInfo *info in [self mobileProcesses]) {
-        if ([info.name isEqualToString:name]) return info;
+        if ([info.name isEqualToString:name])
+            return [self processForPID:info.pid];
     }
     return nil;
 }

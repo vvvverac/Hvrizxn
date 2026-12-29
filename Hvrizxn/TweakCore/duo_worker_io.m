@@ -98,12 +98,24 @@ typedef struct {
     uint64_t magic;
     uint32_t sequence;
     uint32_t command;
+    // Trigger only (zero for Start/Restore): live values re-read by the
+    // controller after the exception action went live. The worker checks
+    // them against the prevalidated post-wake plan before storing.
+    uint64_t triggerAddress;
+    uint64_t triggerValue;
+    uint64_t auxAddress;
+    uint64_t auxValue;
 } RCDuoWorkerTROCommandFrame;
 
 _Static_assert(sizeof(RCDuoWorkerTROResultFrame) == 64,
                "TRO result frame wire layout changed");
-_Static_assert(sizeof(RCDuoWorkerTROCommandFrame) == 16,
+_Static_assert(sizeof(RCDuoWorkerTROCommandFrame) == 48,
                "TRO command frame wire layout changed");
+
+// AST_MACH_EXCEPTION (0x1000, an AST_PER_THREAD bit) in the upper dword of
+// the qword that holds cpu_data.cpu_pending_ast at +0x4c.
+static const uint64_t kDuoWorkerPendingASTGuardBit =
+    UINT64_C(0x1000) << 32;
 
 static NSError *RCIOError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:RCDuoWorkerIOErrorDomain code:code
@@ -561,6 +573,9 @@ BOOL RCDuoWorkerIOTROFinish(RCDuoWorkerIO *io,
 }
 
 static BOOL RCIOSendPostWakeCommand(RCDuoWorkerIO *io, uint32_t command,
+                                    uint64_t triggerAddress,
+                                    uint64_t triggerValue,
+                                    uint64_t auxAddress, uint64_t auxValue,
                                     NSError **error, NSString *label) {
     uint32_t sequence = io ? io->postWakeScriptSequence : 0;
     if (!io || io->fd < 0 || !sequence) {
@@ -572,13 +587,17 @@ static BOOL RCIOSendPostWakeCommand(RCDuoWorkerIO *io, uint32_t command,
         .magic = kDuoWorkerTROCommandMagic,
         .sequence = sequence,
         .command = command,
+        .triggerAddress = triggerAddress,
+        .triggerValue = triggerValue,
+        .auxAddress = auxAddress,
+        .auxValue = auxValue,
     };
     BOOL sent = RCIOTransferTimedNonblocking(
         io->fd, &frame, sizeof(frame), YES, 5000);
     fprintf(stderr,
-        "RC DUO WORKER_IO post_wake_command label=%s seq=%u command=%u sent=%d mode=socket-frame errno=%d\n",
-        label.UTF8String ?: "unknown", sequence, command, sent,
-        sent ? 0 : errno);
+        "RC DUO WORKER_IO post_wake_command label=%s seq=%u command=%u trigger=0x%016llx aux=0x%016llx sent=%d mode=socket-frame errno=%d\n",
+        label.UTF8String ?: "unknown", sequence, command, triggerValue,
+        auxAddress ? auxValue : 0, sent, sent ? 0 : errno);
     if (!sent) {
         if (error) *error = RCIOError(20, [NSString stringWithFormat:
             @"%@ command frame failed", label]);
@@ -624,7 +643,9 @@ static BOOL RCIOWaitPostWakeCompletion(RCDuoWorkerIO *io,
     return YES;
 }
 
-BOOL RCDuoWorkerIOTROTrigger(RCDuoWorkerIO *io, NSError **error) {
+BOOL RCDuoWorkerIOTROTrigger(RCDuoWorkerIO *io, uint64_t triggerAddress,
+                             uint64_t triggerValue, uint64_t auxAddress,
+                             uint64_t auxValue, NSError **error) {
     if (!io || io->fd < 0 || !io->postWakeScriptSequence ||
         io->postWakeTriggered) {
         if (error) *error = RCIOError(18,
@@ -632,7 +653,8 @@ BOOL RCDuoWorkerIOTROTrigger(RCDuoWorkerIO *io, NSError **error) {
         return NO;
     }
     if (!RCIOSendPostWakeCommand(
-            io, RCDuoWorkerCommandTrigger, error, @"trigger")) return NO;
+            io, RCDuoWorkerCommandTrigger, triggerAddress, triggerValue,
+            auxAddress, auxValue, error, @"trigger")) return NO;
     BOOL passed = RCIOWaitPostWakeCompletion(
         io, 8, RCDuoTROResultTriggered | RCDuoTROResultQuiesced,
         error, @"trigger");
@@ -647,7 +669,8 @@ BOOL RCDuoWorkerIOTRORestore(RCDuoWorkerIO *io, NSError **error) {
         return NO;
     }
     if (!RCIOSendPostWakeCommand(
-            io, RCDuoWorkerCommandRestore, error, @"restore")) return NO;
+            io, RCDuoWorkerCommandRestore, 0, 0, 0, 0,
+            error, @"restore")) return NO;
     BOOL passed = RCIOWaitPostWakeCompletion(
         io, 9, RCDuoTROResultRestored | RCDuoTROResultQuiesced,
         error, @"restore");
@@ -758,7 +781,8 @@ static BOOL RCIOWorkerSendResultFrame(int client, uint32_t sequence,
 
 static BOOL RCIOWorkerWaitCommandFrame(int client, uint32_t sequence,
                                        uint32_t command,
-                                       uint32_t timeoutMs) {
+                                       uint32_t timeoutMs,
+                                       RCDuoWorkerTROCommandFrame *outFrame) {
     uint64_t started = RCIOMonotonicMilliseconds();
     RCDuoWorkerTROCommandFrame frame = {0};
     BOOL received = RCIOTransferTimedNonblocking(
@@ -772,6 +796,7 @@ static BOOL RCIOWorkerWaitCommandFrame(int client, uint32_t sequence,
         "RC DUO WORKER_IO post_wake_command_frame command=%u seq=%u received=%d valid=%d wait_ms=%u timeout_ms=%u errno=%d\n",
         command, sequence, received, valid, waitMs, timeoutMs,
         valid ? 0 : errno);
+    if (valid && outFrame) *outFrame = frame;
     return valid;
 }
 
@@ -878,7 +903,7 @@ static BOOL RCIOWorkerTROScript(
     // the old race where the worker sampled a zero kstack before the helper
     // had entered thread_set_exception_ports.
     if (!RCIOWorkerWaitCommandFrame(client, request->sequence,
-                                    RCDuoWorkerCommandStart, 30000)) {
+                                    RCDuoWorkerCommandStart, 30000, NULL)) {
         fprintf(stderr,
             "RC DUO WORKER_IO script_start=TIMEOUT seq=%u\n",
             request->sequence);
@@ -1125,8 +1150,10 @@ complete:;
     // the parked helper. Wait for that verified helper return before issuing
     // AST_GUARD. The socket is kept nonblocking throughout this parked-helper
     // interval so a lost frame cannot strand either process in sbwait.
+    RCDuoWorkerTROCommandFrame triggerFrame = {0};
     if (!RCIOWorkerWaitCommandFrame(client, request->sequence,
-                                    RCDuoWorkerCommandTrigger, 120000)) {
+                                    RCDuoWorkerCommandTrigger, 120000,
+                                    &triggerFrame)) {
         result.phase = 9;
         result.flags &= ~RCDuoTROResultQuiesced;
         finalStatus = RCIOWorkerRestorePostWake(&plan.postWake, o);
@@ -1140,14 +1167,55 @@ complete:;
         return NO;
     }
 
+    // The controller re-reads the live AST qword after the exception action
+    // is installed and sends that fresh value in the trigger frame, so the
+    // max-store is not skipped because other threads raised AST bits after
+    // the discovery snapshot. It may also send a second max-store for
+    // cpu_data.cpu_pending_ast when the target is the thread currently
+    // active on that CPU: a raw store to thread->ast alone is invisible to a
+    // thread that never switches out. Both values are validated against the
+    // prevalidated plan; anything inconsistent falls back to the plan.
+    uint64_t triggerAddress = plan.postWake.triggerAddress;
+    uint64_t triggerValue = plan.postWake.triggerValue;
+    uint64_t auxAddress = 0, auxValue = 0;
+    BOOL triggerExtended = triggerFrame.triggerAddress == triggerAddress &&
+        triggerFrame.triggerValue != 0 &&
+        (triggerFrame.triggerValue & triggerValue) == triggerValue;
+    if (triggerExtended) {
+        triggerValue = triggerFrame.triggerValue;
+    } else if (triggerFrame.triggerAddress || triggerFrame.triggerValue) {
+        fprintf(stderr,
+            "RC DUO WORKER_IO post_wake_trigger_extended_reject address=0x%016llx value=0x%016llx plan_address=0x%016llx plan_value=0x%016llx\n",
+            triggerFrame.triggerAddress, triggerFrame.triggerValue,
+            triggerAddress, plan.postWake.triggerValue);
+    }
+    if (triggerFrame.auxAddress && triggerFrame.auxValue) {
+        BOOL auxValid = (triggerFrame.auxAddress & 7) == 0 &&
+            RCIOIsKernelPointer(triggerFrame.auxAddress) &&
+            (triggerFrame.auxValue & kDuoWorkerPendingASTGuardBit) != 0;
+        if (auxValid) {
+            auxAddress = triggerFrame.auxAddress;
+            auxValue = triggerFrame.auxValue;
+        } else {
+            fprintf(stderr,
+                "RC DUO WORKER_IO post_wake_trigger_aux_reject address=0x%016llx value=0x%016llx\n",
+                triggerFrame.auxAddress, triggerFrame.auxValue);
+        }
+    }
+
     result.phase = 8;
     result.flags &= ~RCDuoTROResultQuiesced;
-    finalStatus = krw_kmax64(
-        plan.postWake.triggerAddress, plan.postWake.triggerValue);
+    finalStatus = krw_kmax64(triggerAddress, triggerValue);
     fprintf(stderr,
-        "RC DUO WORKER_IO post_wake_trigger address=0x%016llx value=0x%016llx status=%d\n",
-        plan.postWake.triggerAddress, plan.postWake.triggerValue,
-        finalStatus);
+        "RC DUO WORKER_IO post_wake_trigger address=0x%016llx value=0x%016llx extended=%d status=%d\n",
+        triggerAddress, triggerValue, triggerExtended, finalStatus);
+    if (finalStatus == KRWStatusOK && auxAddress) {
+        int auxStatus = krw_kmax64(auxAddress, auxValue);
+        fprintf(stderr,
+            "RC DUO WORKER_IO post_wake_trigger_aux address=0x%016llx value=0x%016llx status=%d\n",
+            auxAddress, auxValue, auxStatus);
+        if (auxStatus != KRWStatusOK) finalStatus = auxStatus;
+    }
     if (finalStatus == KRWStatusOK) {
         result.flags |= RCDuoTROResultTriggered;
         finalStatus = krw_transport_quiesce(180000);
@@ -1165,7 +1233,7 @@ complete:;
     // the controller can unwind the three temporary target words.
     BOOL restoreCommand = RCIOWorkerWaitCommandFrame(
         client, request->sequence,
-        RCDuoWorkerCommandRestore, 120000);
+        RCDuoWorkerCommandRestore, 120000, NULL);
     result.phase = 9;
     result.flags &= ~RCDuoTROResultQuiesced;
     finalStatus = RCIOWorkerRestorePostWake(&plan.postWake, o);

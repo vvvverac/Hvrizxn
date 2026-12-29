@@ -59,6 +59,9 @@ NSData *TCDecompressLZMA(NSData *data, NSError **error) {
         if (error) *error = TCDecompressMakeError(@"lzma allocation failed");
         return nil;
     }
+    // The SDK leaves the decoder uninitialised until Init is called; without
+    // this the first block decode fails part-way with SZ_ERROR_FAIL.
+    LzmaDec_Init(&state);
 
     const Byte *src = bytes + 13;
     SizeT srcLen = data.length - 13;
@@ -127,15 +130,19 @@ NSData *TCDecompressXZ(NSData *data, NSError **error) {
         SizeT destLen = chunk;
         SizeT inLen = total - pos;
         ECoderStatus status = CODER_STATUS_NOT_SPECIFIED;
+        // CODER_FINISH_END must not be used with a dest-limited call: when the
+        // 1 MB output chunk fills before the block ends the decoder reports
+        // SZ_ERROR_DATA. ANY chunks the output; completion is detected with
+        // XzUnpacker_IsStreamWasFinished() after the input is consumed.
         SRes res = XzUnpacker_Code(unpacker, dest, &destLen, src + pos, &inLen,
-                                   1, CODER_FINISH_END, &status);
+                                   1, CODER_FINISH_ANY, &status);
         pos += inLen;
         [out setLength:out.length - chunk + destLen];
         if (res != SZ_OK) {
             failure = [NSString stringWithFormat:@"xz decode failed (%d)", (int)res];
             break;
         }
-        if (status == CODER_STATUS_FINISHED_WITH_MARK) { finished = YES; break; }
+        if (XzUnpacker_IsStreamWasFinished(unpacker)) { finished = YES; break; }
         if (pos >= total && destLen == 0) {
             if (XzUnpacker_IsStreamWasFinished(unpacker)) finished = YES;
             break;

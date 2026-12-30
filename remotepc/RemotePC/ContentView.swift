@@ -187,7 +187,6 @@ struct ContentView: View {
                 .autocapitalization(.none)
                 .autocorrectionDisabled()
                 .keyboardType(.default)
-                .returnKeyType(.default)
                 .foregroundColor(.white)
                 .font(.system(size: 16))
                 .onSubmit {

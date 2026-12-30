@@ -1,0 +1,50 @@
+name: Build RemotePC
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Install xcodegen
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          PREFIX="$RUNNER_TEMP/xcodegen-prefix"
+          mkdir -p "$PREFIX"
+          PREFIX="$PREFIX" bash "$RUNNER_TEMP/xcodegen-dist/xcodegen/install.sh"
+          ls "$PREFIX/share/xcodegen/SettingPresets" >/dev/null
+          echo "$RUNNER_TEMP/xcodegen-prefix/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/xcodegen-prefix/bin/xcodegen" --version
+      - name: Generate Xcode project
+        working-directory: remotepc
+        run: xcodegen generate
+      - name: Build unsigned IPA
+        working-directory: remotepc
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          xcodebuild -project RemotePC.xcodeproj -scheme RemotePC \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            -quiet build
+          APP="build/DerivedData/Build/Products/Release-iphoneos/RemotePC.app"
+          test -d "$APP"
+          rm -rf build/Payload && mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          (cd build && rm -f RemotePC.ipa && zip -qry RemotePC.ipa Payload)
+          ls -l build/RemotePC.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RemotePC-unsigned
+          path: remotepc/build/RemotePC.ipa
+          retention-days: 7

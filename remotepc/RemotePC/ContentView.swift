@@ -190,7 +190,7 @@ struct ContentView: View {
                 .foregroundColor(.white)
                 .font(.system(size: 16))
                 .onSubmit {
-                    session.tapKey(0x24)
+                    session.tapKey(0x0D)
                     clearTypedBuffer()
                 }
                 .onChange(of: typeBuffer) { newValue in
@@ -216,9 +216,9 @@ struct ContentView: View {
                 toolToggle("Shift", isOn: $shiftOn, vk: 0x10)
                 toolToggle("Win", isOn: $winOn, vk: 0x5B)
                 toolButton("Esc") { session.tapKey(0x1B) }
-                toolButton("Tab") { session.tapKey(0x30) }
-                toolButton("Enter") { session.tapKey(0x24) }
-                toolButton("⌫") { session.tapKey(0x33) }
+                toolButton("Tab") { session.tapKey(0x09) }
+                toolButton("Enter") { session.tapKey(0x0D) }
+                toolButton("⌫") { session.tapKey(0x08) }
                 toolButton(keyboardOn ? "Hide keys" : "Keys") {
                     keyboardOn.toggle()
                 }
@@ -278,7 +278,7 @@ struct ContentView: View {
             if !added.isEmpty { session.text(added) }
         } else if old.hasPrefix(newValue) {
             let removed = old.count - newValue.count
-            for _ in 0..<removed { session.tapKey(0x33) }
+            for _ in 0..<removed { session.tapKey(0x08) }
         } else {
             // Unexpected edit (e.g. cursor moved): send what is new if it extends the old text, otherwise nothing.
             if newValue.hasPrefix(old) {

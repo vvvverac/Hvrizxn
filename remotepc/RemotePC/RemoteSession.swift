@@ -160,7 +160,7 @@ final class RemoteSession: ObservableObject {
 
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        tcp.connectTimeout = 3
+        tcp.connectionTimeout = 3
         tcp.enableKeepalive = true
         tcp.keepaliveIdle = 2
         tcp.keepaliveInterval = 1

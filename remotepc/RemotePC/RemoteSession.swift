@@ -248,8 +248,11 @@ final class RemoteSession: ObservableObject {
                     break
                 }
                 if self.recvBuffer.count < 20 + len { break }
-                let jpeg = self.recvBuffer.subdata(in: 20..<(20 + len))
+                // Data slices keep their startIndex after removeFirst, so compute ranges from startIndex.
+                let base = self.recvBuffer.startIndex
+                let jpeg = self.recvBuffer.subdata(in: (base + 20)..<(base + 20 + len))
                 self.recvBuffer.removeFirst(20 + len)
+                if self.recvBuffer.isEmpty { self.recvBuffer = Data() }
                 lastJPEG = jpeg
                 lastW = w
                 lastH = h
